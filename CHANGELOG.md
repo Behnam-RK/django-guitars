@@ -10,6 +10,17 @@ Full history and diffs: [GitHub releases](https://github.com/Behnam-RK/django-gu
 
 ## [Unreleased]
 
+## [2.23.0] - 2026-12-30
+
+### Added
+
+- **`GUITARS_TRANSACTION_POOLING` (default `False`), for a deployment behind a pooler in transaction mode** (pgbouncer `pool_mode = transaction`, Cloud SQL Managed Connection Pooling; [ADR 0045](docs/adr/0045-a-statement-outside-a-transaction-brings-its-own.md)). Outside a transaction the tenant scope is published at session level, and such a pooler hands the backend to another client with it still set, so a query could read or write under another client's tenant or its bypass. With the setting on, nothing is published at session level: a statement outside `atomic()` runs in its own short transaction carrying its scope, one with no scope included, and every publish clears each dimension any model declares, so a leftover from a client without the setting is not read either. It costs three extra round trips per statement outside `atomic()`. Off, nothing changes.
+- `guitars.tenancy.E004` (the setting is not a bool) and `guitars.tenancy.W003` (the setting is on and an alias does not say whether server-side cursors are disabled; an explicit `'DISABLE_SERVER_SIDE_CURSORS': False` declares an alias that bypasses the pooler).
+
+### Fixed
+
+- **The documented fix for transaction pooling did not work.** `docs/tenancy.md` and `guitars.tenancy.W002` recommended pgbouncer's `server_reset_query = DISCARD ALL`, which pgbouncer does not run in transaction mode unless `server_reset_query_always` is on. **If you followed that advice, you are exposed:** set `GUITARS_TRANSACTION_POOLING = True`, or `server_reset_query_always = 1`. Both now say so.
+
 ## [2.22.0] - 2026-10-09
 
 ### Added
@@ -513,7 +524,8 @@ First stable release. **BREAKING:** the instrument ladder shifted down one rung 
 
 - Added: initial release — `SetarModel`, `GuitarModel`, `SoftDeletableModel`, `DisableSignals`, `makeguitarmigrations`.
 
-[Unreleased]: https://github.com/Behnam-RK/django-guitars/compare/v2.22.0...HEAD
+[Unreleased]: https://github.com/Behnam-RK/django-guitars/compare/v2.23.0...HEAD
+[2.23.0]: https://github.com/Behnam-RK/django-guitars/releases/tag/v2.23.0
 [2.22.0]: https://github.com/Behnam-RK/django-guitars/releases/tag/v2.22.0
 [2.21.0]: https://github.com/Behnam-RK/django-guitars/releases/tag/v2.21.0
 [2.20.1]: https://github.com/Behnam-RK/django-guitars/releases/tag/v2.20.1

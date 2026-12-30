@@ -11,7 +11,11 @@ from django.core.exceptions import FieldDoesNotExist
 from django.db import models
 
 
-__all__ = ['local_tenant_fields', 'tenant_spec']
+__all__ = ['DECLARED_DIMENSIONS', 'local_tenant_fields', 'tenant_spec']
+
+#: Every dimension ``tenanted_manager()`` was ever given. Not what a model is tenanted on (that is
+#: :func:`tenant_spec`): what a pooled backend may hold a leftover of, so ``guc`` can clear it.
+DECLARED_DIMENSIONS: set[str] = set()
 
 
 def _meta(model: type[models.Model]):

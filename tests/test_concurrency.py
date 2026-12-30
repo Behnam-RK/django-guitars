@@ -331,9 +331,9 @@ class TestPgbouncerTransactionPooling:
         )
 
     def test_reset_all_is_what_a_pooler_should_be_configured_to_run_between_clients(self):
-        """The mitigation, proven not assumed: ``DISCARD ALL`` (a properly configured
-        pgbouncer's ``server_reset_query``) clears exactly the state the previous test
-        showed leaking, on the same one-backend setup."""
+        """``DISCARD ALL`` clears exactly the state the previous test showed leaking, on the same
+        one-backend setup. pgbouncer runs it in transaction mode only with
+        ``server_reset_query_always``; the previous test leaks with its default configuration."""
         with self._connect() as client_a, client_a.cursor() as cursor:
             cursor.execute("SET tenant.label = 'should-not-survive-a-reset'")
             cursor.execute('DISCARD ALL')

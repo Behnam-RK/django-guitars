@@ -292,10 +292,20 @@ def _text(sql: object) -> str | None:
     return sql if isinstance(sql, str) else None
 
 
+def _readable(connection: BaseDatabaseWrapper, sql: object) -> object:
+    """*sql* with a driver object (``psycopg.sql``) rendered, so that a ``BEGIN`` or ``COMMIT`` in
+    one is recognised. Only in pooled mode: the default mode has never read them."""
+    as_string = getattr(sql, 'as_string', None)
+    if as_string is None or connection.vendor != 'postgresql' or not _pooled():
+        return sql
+    with connection.wrap_database_errors:
+        return as_string(connection.connection)
+
+
 def _reverts_a_set(sql: object) -> bool:
     """Whether *sql* undoes every ``SET LOCAL``: a statement that begins ``ROLLBACK``, ``ABORT``,
     ``COMMIT`` or ``END`` (``AND CHAIN`` included), or a multi-statement string containing one.
-    Text and bytes only; a driver object cannot be read without a connection."""
+    Text and bytes only; see :func:`_readable` for a driver object."""
     sql = _text(sql)
     if sql is None:
         return False
@@ -314,9 +324,13 @@ def _lone_statement(sql: object) -> str | None:
 
 
 def _opens_a_transaction(sql: object) -> bool:
-    """Whether *sql* is a lone ``BEGIN``/``START TRANSACTION``."""
-    sql = _lone_statement(sql)
-    return sql is not None and _word(sql, 0)[0] in {'BEGIN', 'START'}
+    """Whether *sql* starts with ``BEGIN``/``START TRANSACTION``, whatever follows it."""
+    return _word(_text(sql) or '', 0)[0] in {'BEGIN', 'START'}
+
+
+def _in_transaction(connection: BaseDatabaseWrapper) -> bool:
+    """Whether the driver has a transaction open, Django's or not."""
+    return connection.connection.info.transaction_status in _IN_TRANSACTION
 
 
 def _needs_own_transaction(connection: BaseDatabaseWrapper, sql: object) -> bool:
@@ -326,10 +340,10 @@ def _needs_own_transaction(connection: BaseDatabaseWrapper, sql: object) -> bool
         return False
     if connection.in_atomic_block or not connection.get_autocommit():
         return False
-    return (
-        connection.connection.info.transaction_status not in _IN_TRANSACTION
-        and not _opens_a_transaction(sql)
-    )
+    if _in_transaction(connection):
+        return False
+    # With more behind the BEGIN, that needs the scope published before it.
+    return not _opens_a_transaction(sql) or _lone_statement(sql) is None
 
 
 def _refuses_a_transaction(exc: BaseException) -> bool:
@@ -347,11 +361,13 @@ def _in_own_transaction(
     """Run *statement*, which sends *sql*, in a short transaction carrying the frame. Not
     ``atomic()``: it finds the connection by alias, and ``_nodb_cursor``'s is not registered."""
     state = desired_state()  # first: a refused value must not leave a transaction open
-    _issue(connection, 'BEGIN')
     try:
+        _issue(connection, 'BEGIN')
         _publish(connection, state)
         result = statement()
-        _issue(connection, 'COMMIT')
+        # Still open after a BEGIN of the caller's, it is theirs to end: ``BEGIN; LOCK TABLE ...``.
+        if not (_opens_a_transaction(sql) and _in_transaction(connection)):
+            _issue(connection, 'COMMIT')
     except BaseException as exc:
         try:
             _issue(connection, 'ROLLBACK')
@@ -374,11 +390,12 @@ def _wrapper(
     # Re-entrancy guard: _publish issues SQL of its own through this same path.
     syncing = getattr(connection, _SYNCING, False)
     statement = functools.partial(execute, sql, params, many, context)
-    own_transaction = not syncing and _needs_own_transaction(connection, sql)
+    text = _readable(connection, sql)
+    own_transaction = not syncing and _needs_own_transaction(connection, text)
     if not (syncing or own_transaction):
         _ensure(connection)
     try:
-        return _in_own_transaction(connection, sql, statement) if own_transaction else statement()
+        return _in_own_transaction(connection, text, statement) if own_transaction else statement()
     except Exception as exc:
         violation = _rls_violation(exc)
         if violation is None:
@@ -393,7 +410,8 @@ def _wrapper(
         ) from exc
     finally:
         # In ``finally``: a stale cache fails open, one extra republish does not.
-        if not syncing and _reverts_a_set(sql):
+        # Pooled, one that cannot be read (a template string) may have ended the transaction.
+        if not syncing and (_reverts_a_set(text) or (_text(text) is None and _pooled())):
             _distrust(connection)
 
 

@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import pytest
 from django.db import DatabaseError, IntegrityError, connection, connections, transaction
 from django.test.utils import override_settings
+from psycopg import sql as driver_sql
 
 from guitars.gucs import guc_name
 from guitars.tenancy import TenantScopeViolation, TenantValueError, guc, tenancy_bypassed, tenant
@@ -171,6 +172,41 @@ class TestInsideATransaction:
             assert _status() == _IDLE
             assert scalar(_COUNT) == 1
 
+    @pytest.mark.parametrize(
+        'opener',
+        [
+            'BEGIN; -- start',
+            "START TRANSACTION; SET LOCAL lock_timeout = '5s'",
+            driver_sql.SQL('BEGIN'),
+            driver_sql.SQL('BEGIN; SELECT 1'),
+        ],
+    )
+    def test_a_transaction_the_caller_leaves_open_stays_theirs(self, pooled, opener):
+        with tenant(label=pooled.a):
+            before = scalar(f'SELECT title FROM {Release._meta.db_table}')
+            execute(opener)
+            assert _status() == _INTRANS
+            execute(f"UPDATE {Release._meta.db_table} SET title = 'changed'")
+            execute('ROLLBACK')
+
+            assert scalar(f'SELECT title FROM {Release._meta.db_table}') == before
+
+    def test_a_commit_as_a_driver_object_ends_the_published_scope(self, pooled):
+        _leave_behind(bypass='on')
+        with transaction.atomic():
+            assert scalar(_COUNT) == 0
+            execute(driver_sql.SQL('COMMIT'))
+            assert scalar(_COUNT) == 0
+
+    def test_a_commit_nothing_can_read_ends_it_too(self, pooled):
+        """``t'COMMIT'``: psycopg runs a template string, which has no ``as_string()``."""
+        template = pytest.importorskip('string.templatelib').Template
+        _leave_behind(bypass='on')
+        with transaction.atomic():
+            assert scalar(_COUNT) == 0
+            execute(template('COMMIT'))
+            assert scalar(_COUNT) == 0
+
     def test_an_aborted_raw_transaction_can_be_rolled_back(self, pooled):
         with tenant(label=pooled.a):
             execute('START TRANSACTION')
@@ -240,6 +276,18 @@ class TestAFailedStatement:
 
         assert _status() == _IDLE
 
+    def test_an_interrupt_after_the_begin_leaves_nothing_open(self, pooled):
+        def interrupt(execute, sql, params, many, context):
+            result = execute(sql, params, many, context)
+            if sql == 'BEGIN':
+                raise KeyboardInterrupt
+            return result
+
+        with connection.execute_wrapper(interrupt), pytest.raises(KeyboardInterrupt):
+            execute('SELECT 1')
+
+        assert _status() == _IDLE
+
     def test_a_connection_that_cannot_roll_back_is_dropped(self, pooled):
         with pytest.raises(DatabaseError):
             execute('SELECT pg_terminate_backend(pg_backend_pid())')
@@ -306,7 +354,8 @@ class TestAStatementThatRefusesATransaction:
         ('BEGIN', True),
         (b'begin;', True),
         ('-- x\nSTART TRANSACTION READ ONLY', True),
-        ('BEGIN; SELECT 1', False),
+        ('BEGIN; SELECT 1', True),
+        ('SELECT 1; BEGIN', False),
         ('SELECT 1', False),
         (object(), False),
     ],

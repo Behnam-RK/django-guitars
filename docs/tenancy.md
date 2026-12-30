@@ -59,9 +59,7 @@ An MTI child gets its **own** owner-join policy rather than relying on the ances
 
 ## Connection pooling
 
-`tenancy/guc.py` publishes the active scope as `tenant.*` PostgreSQL session settings; its cache is proven correct under `CONN_MAX_AGE` and Django's own psycopg pool by `tests/test_concurrency.py`, but has no visibility into an **external, transaction-pooling connection pooler** (e.g. pgbouncer `POOL_MODE: transaction`) in front of that connection. There, a physical backend is handed to a different logical client between transactions without resetting a session-level `SET`, so a leftover `tenant.org = 'acme'` makes the next client's queries run as if they had opened `tenant(org=acme)` themselves — silently, and **fails open**: RLS matches the wrong tenant instead of denying. `TestPgbouncerTransactionPooling` demonstrates both the leak and the fix against a real pgbouncer (opt-in via `docker compose --profile pooling up -d --wait`).
-
-**The fix lives in the pooler's configuration, not in Django or guitars**: set `server_reset_query = DISCARD ALL` in `pgbouncer.ini` — standard guidance independent of guitars, likely already correct for any app pooling through pgbouncer in transaction mode. `guitars.tenancy.W002` (`check_pooling_leaks_tenant_gucs`) warns when `DISABLE_SERVER_SIDE_CURSORS` is on — Django's own signal for this pooling mode — as a nudge, not a verdict: the risk applies to every tenanted deployment behind a transaction-pooling external pooler regardless of that setting.
+`tenancy/guc.py` publishes the active scope as `tenant.*` PostgreSQL settings, at session level outside a transaction and `SET LOCAL` inside one. Its cache is proven correct under `CONN_MAX_AGE` and Django's own psycopg pool by `tests/test_concurrency.py`. Behind an **external pooler in transaction mode** (pgbouncer `pool_mode = transaction`, Cloud SQL Managed Connection Pooling) the session-level half is wrong: a backend goes to another client between transactions with its settings intact, so a leftover `tenant.org = 'acme'` or `tenant.bypass = 'on'` answers the next client's queries, and it **fails open**. **Set `GUITARS_TRANSACTION_POOLING = True` there** (2.23.0, [ADR 0045](adr/0045-a-statement-outside-a-transaction-brings-its-own.md)). Nothing is then published at session level. A statement outside a transaction runs as `BEGIN`, publish, statement, `COMMIT`, whether or not a scope is open, and every publish also clears each dimension any model declares, so a leftover another client set is not read either. Inside `atomic()` the scope is published once per transaction, as before. It costs three extra round trips per statement outside `atomic()`, and needs `DISABLE_SERVER_SIDE_CURSORS` on the alias; [Connection pooling](connection-pooling.md) has what it does not cover, and why pgbouncer's `server_reset_query` alone is no substitute.
 
 ## Settings
 
@@ -74,6 +72,7 @@ An MTI child gets its **own** owner-join policy rather than relying on the ances
 | `GUITARS_TENANT_POLICIES` | `True` | `False` keeps Python-only, database untouched. |
 | `GUITARS_RLS_FORCE` | `True` | `False` ships policies inert, for a staged retrofit. |
 | `GUITARS_RLS_EXEMPT_ROLES` | `[]` | Roles granted a `SELECT`-only exemption policy. |
+| `GUITARS_TRANSACTION_POOLING` | `False` | `True` behind a transaction-mode pooler; see [Connection pooling](#connection-pooling). |
 
 ## Rolling it out onto a populated database
 

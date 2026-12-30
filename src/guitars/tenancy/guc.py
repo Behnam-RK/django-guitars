@@ -4,9 +4,11 @@ CLAUDE.md's checklist and :func:`_transaction_marker`."""
 
 from __future__ import annotations
 
+import functools
 import re
 from typing import TYPE_CHECKING
 
+from django.conf import settings
 from django.db import connections, transaction
 from django.db.backends.signals import connection_created
 
@@ -20,6 +22,7 @@ from .scope import (
     get_tenant,
     reject_separator,
 )
+from .spec import DECLARED_DIMENSIONS
 
 
 if TYPE_CHECKING:
@@ -49,6 +52,17 @@ _ENDS_ONE_WORD = re.compile(
 _RLS_SQLSTATE = '42501'
 # SQLSTATE 25P02 in_failed_sql_transaction -- every statement is refused until rollback.
 _ABORTED_SQLSTATE = '25P02'
+# SQLSTATE 25001 active_sql_transaction -- "VACUUM cannot run inside a transaction block".
+_REFUSES_A_TRANSACTION_SQLSTATE = '25001'
+
+# libpq's PQTRANS_INTRANS and PQTRANS_INERROR, which psycopg and psycopg2 both report.
+_IN_TRANSACTION = frozenset({2, 3})
+
+
+def _pooled() -> bool:
+    """Whether a transaction-pooling pooler sits in front of PostgreSQL, so that nothing set at
+    session level is ours after the statement -- see ``docs/tenancy.md``'s "Connection pooling"."""
+    return bool(getattr(settings, 'GUITARS_TRANSACTION_POOLING', False))
 
 
 def _sqlstate(exc: BaseException) -> str | None:
@@ -118,7 +132,18 @@ def _marker_live(connection: BaseDatabaseWrapper, marker: Callable[[], None] | N
     return any(hook is marker for _, hook, *_ in connection.run_on_commit)
 
 
+def _issue(connection: BaseDatabaseWrapper, sql: str, params: list | None = None) -> None:
+    """Run a statement of the publisher's own, which :func:`_wrapper` must not publish for."""
+    setattr(connection, _SYNCING, True)
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(sql, params)
+    finally:
+        setattr(connection, _SYNCING, False)
+
+
 def _publish(connection: BaseDatabaseWrapper, state: dict[str, str]) -> None:
+    pooled = _pooled()
     cached = getattr(connection, _CACHE, None)
     previous = cached[0] if cached else {}
     updates = dict(state)
@@ -127,21 +152,28 @@ def _publish(connection: BaseDatabaseWrapper, state: dict[str, str]) -> None:
     # transaction is undone when it ends, and the cache holds only the desired state.
     for stale in (*previous, *getattr(connection, _NAMES, ())):
         updates.setdefault(stale, '')
+    if pooled:
+        # The backend may carry a leftover some *other* client set at session level, which this
+        # connection never published and so cannot remember: clear all that a policy may read.
+        for dimension in DECLARED_DIMENSIONS:
+            updates.setdefault(guc_name(dimension), '')
 
     # Transaction-local inside a block: it then cannot outlive the block, so a commit or
     # rollback can't leave a value we'd wrongly believe is still set.
-    is_local = connection.in_atomic_block
+    is_local = pooled or connection.in_atomic_block
     fragments = ', '.join(['set_config(%s, %s, %s)'] * len(updates))
     params: list[str | bool] = []
     for name, value in updates.items():
         params += [name, value, is_local]
 
-    setattr(connection, _SYNCING, True)
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute(f'SELECT {fragments}', params)  # noqa: S608 - fixed fragments, bound params
-    finally:
-        setattr(connection, _SYNCING, False)
+    _issue(connection, f'SELECT {fragments}', params)  # noqa: S608 - fixed fragments, bound params
+    # Never forgotten: a clear is undone by a rollback of a transaction Django cannot see (a raw
+    # BEGIN), and only the name says what to clear then. Dimension names are model field names.
+    setattr(connection, _NAMES, getattr(connection, _NAMES, frozenset()) | updates.keys())
+    if pooled and not connection.in_atomic_block:
+        # Local to a transaction Django cannot see, so nothing would say when it ended.
+        setattr(connection, _CACHE, None)
+        return
     # Registered only after the write landed, so a failed publish leaves no marker
     # claiming this transaction is already up to date -- and the one it replaces is
     # swapped out in place, only once there is a successor.
@@ -150,9 +182,6 @@ def _publish(connection: BaseDatabaseWrapper, state: dict[str, str]) -> None:
         if is_local
         else None
     )
-    # Never forgotten: a clear is undone by a rollback of a transaction Django cannot see (a raw
-    # BEGIN), and only the name says what to clear then. Dimension names are model field names.
-    setattr(connection, _NAMES, getattr(connection, _NAMES, frozenset()) | updates.keys())
     setattr(connection, _CACHE, (state, _fingerprint(connection), marker))
 
 
@@ -178,6 +207,11 @@ def _ensure(connection: BaseDatabaseWrapper) -> None:
         return
     state = desired_state()
     cached = getattr(connection, _CACHE, None)
+    if _pooled() and not (connection.in_atomic_block and connection.commit_on_exit):
+        # Only an atomic() that commits its own transaction vouches for a SET LOCAL. Under
+        # set_autocommit(False) a manual commit() ends it, sends no statement we see, and leaves
+        # the marker's hook registered.
+        cached = None
     if cached is not None:
         cached_state, cached_fingerprint, marker = cached
         if (
@@ -251,13 +285,19 @@ def _word(sql: str, at: int) -> tuple[str, int]:
     return sql[at:end].upper(), end
 
 
+def _text(sql: object) -> str | None:
+    """*sql* as text, or ``None`` for a driver object, unreadable without a connection."""
+    if isinstance(sql, bytes):
+        return sql.decode('utf-8', 'replace')
+    return sql if isinstance(sql, str) else None
+
+
 def _reverts_a_set(sql: object) -> bool:
     """Whether *sql* undoes every ``SET LOCAL``: a statement that begins ``ROLLBACK``, ``ABORT``,
     ``COMMIT`` or ``END`` (``AND CHAIN`` included), or a multi-statement string containing one.
     Text and bytes only; a driver object cannot be read without a connection."""
-    if isinstance(sql, bytes):
-        sql = sql.decode('utf-8', 'replace')
-    if not isinstance(sql, str):
+    sql = _text(sql)
+    if sql is None:
         return False
     word, at = _word(sql, 0)
     if word in _ENDS_ONE:
@@ -266,16 +306,74 @@ def _reverts_a_set(sql: object) -> bool:
     return ';' in body and _ENDS_ONE_WORD.search(body) is not None
 
 
+def _opens_a_transaction(sql: object) -> bool:
+    """Whether *sql* is a lone ``BEGIN``/``START TRANSACTION``. With more behind it, it reads or
+    writes too, and has to be published for like any other statement."""
+    sql = _text(sql)
+    if sql is None or _word(sql, 0)[0] not in {'BEGIN', 'START'}:
+        return False
+    return ';' not in sql.rstrip().rstrip(';')
+
+
+def _needs_own_transaction(connection: BaseDatabaseWrapper, sql: object) -> bool:
+    """Whether no transaction is open for a ``SET LOCAL`` to live in. The driver is asked, not only
+    Django, which cannot see a raw ``BEGIN``: wrapping what follows one would commit it piecemeal."""
+    if connection.vendor != 'postgresql' or not _pooled():
+        return False
+    if connection.in_atomic_block or not connection.get_autocommit():
+        return False
+    return (
+        connection.connection.info.transaction_status not in _IN_TRANSACTION
+        and not _opens_a_transaction(sql)
+    )
+
+
+def _refuses_a_transaction(exc: BaseException) -> bool:
+    """Whether PostgreSQL refused the statement *exc* came from for being in a transaction. Never
+    ``__context__``: an older 25001 being handled would send an unrelated failure round again."""
+    return _REFUSES_A_TRANSACTION_SQLSTATE in (
+        _sqlstate(exc),
+        exc.__cause__ and _sqlstate(exc.__cause__),
+    )
+
+
+def _in_own_transaction(
+    connection: BaseDatabaseWrapper, statement: Callable[[], object]
+) -> object:
+    """Run *statement* in a short transaction carrying the frame. Not ``atomic()``: it looks the
+    connection up by alias, and Django's ``_nodb_cursor`` runs on one that is not registered."""
+    state = desired_state()  # first: a refused value must not leave a transaction open
+    _issue(connection, 'BEGIN')
+    try:
+        _publish(connection, state)
+        result = statement()
+        _issue(connection, 'COMMIT')
+    except BaseException as exc:
+        try:
+            _issue(connection, 'ROLLBACK')
+        except Exception:  # noqa: BLE001 - as atomic() does: drop it, and raise the first error
+            connection.close()
+        if not _refuses_a_transaction(exc):
+            raise
+    else:
+        return result
+    # VACUUM, CREATE DATABASE, CREATE INDEX CONCURRENTLY: refused before doing anything, and none
+    # is subject to a row policy. PostgreSQL says which they are, so no list here can go stale.
+    return statement()
+
+
 def _wrapper(
     execute: Callable, sql: str, params: object, many: bool, context: dict[str, object]
 ) -> object:
     connection: BaseDatabaseWrapper = context['connection']  # ty: ignore[invalid-assignment]
     # Re-entrancy guard: _publish issues SQL of its own through this same path.
     syncing = getattr(connection, _SYNCING, False)
-    if not syncing:
+    statement = functools.partial(execute, sql, params, many, context)
+    own_transaction = not syncing and _needs_own_transaction(connection, sql)
+    if not (syncing or own_transaction):
         _ensure(connection)
     try:
-        return execute(sql, params, many, context)
+        return _in_own_transaction(connection, statement) if own_transaction else statement()
     except Exception as exc:
         violation = _rls_violation(exc)
         if violation is None:

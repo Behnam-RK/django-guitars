@@ -7,6 +7,7 @@ from __future__ import annotations
 from django.apps import apps as django_apps
 from django.conf import settings
 from django.core.checks import Error, Warning, register
+from django.db import connections
 
 from .discovery import tenant_policies_enabled
 from .enforcement import TenantEnforcement
@@ -16,6 +17,7 @@ from .spec import tenant_spec
 __all__ = [
     'check_guitar_models_have_a_tenant',
     'check_migrate_bypasses_tenancy',
+    'check_pooled_server_side_cursors',
     'check_pooling_leaks_tenant_gucs',
     'check_tenancy_settings',
     'register_checks',
@@ -25,8 +27,10 @@ __all__ = [
 ENFORCE_ID = 'guitars.tenancy.E001'
 AUTOFILL_ID = 'guitars.tenancy.E002'
 TENANT_MODEL_ID = 'guitars.tenancy.E003'
+POOLING_SETTING_ID = 'guitars.tenancy.E004'
 MIGRATE_OVERRIDE_ID = 'guitars.tenancy.W001'
 POOLING_ID = 'guitars.tenancy.W002'
+POOLED_CURSORS_ID = 'guitars.tenancy.W003'
 
 
 def _candidate_models(app_configs) -> list:
@@ -38,7 +42,8 @@ def _candidate_models(app_configs) -> list:
 
 
 def check_tenancy_settings(app_configs, **kwargs) -> list[Error]:
-    """Reject a GUITARS_TENANT_ENFORCE / GUITARS_TENANT_AUTOFILL value the guards can't honour."""
+    """Reject a ``GUITARS_TENANT_ENFORCE``, ``GUITARS_TENANT_AUTOFILL`` or
+    ``GUITARS_TRANSACTION_POOLING`` value the guards can't honour."""
     errors = []
 
     configured = getattr(settings, 'GUITARS_TENANT_ENFORCE', TenantEnforcement.STRICT)
@@ -63,6 +68,17 @@ def check_tenancy_settings(app_configs, **kwargs) -> list[Error]:
                 f'{type(autofill).__name__} ({autofill!r}).',
                 hint="A non-empty string such as 'False' would read as True.",
                 id=AUTOFILL_ID,
+            )
+        )
+
+    pooling = getattr(settings, 'GUITARS_TRANSACTION_POOLING', False)
+    if not isinstance(pooling, bool):
+        errors.append(
+            Error(
+                f'GUITARS_TRANSACTION_POOLING must be a bool, got '
+                f'{type(pooling).__name__} ({pooling!r}).',
+                hint='It is read by truthiness, so an empty environment variable turns it off.',
+                id=POOLING_SETTING_ID,
             )
         )
 
@@ -138,7 +154,7 @@ def check_pooling_leaks_tenant_gucs(app_configs, **kwargs) -> list[Warning]:
     """Warn when ``DISABLE_SERVER_SIDE_CURSORS`` suggests an external transaction-pooling
     pooler -- see ``docs/tenancy.md``'s "Connection pooling" for the fails-open mechanism
     this check can't detect directly. A nudge, gated like :func:`check_migrate_bypasses_tenancy`."""
-    if not tenant_policies_enabled():
+    if getattr(settings, 'GUITARS_TRANSACTION_POOLING', False) or not tenant_policies_enabled():
         return []
     if not any(tenant_spec(model) for model in _candidate_models(app_configs)):
         return []
@@ -160,11 +176,43 @@ def check_pooling_leaks_tenant_gucs(app_configs, **kwargs) -> list[Warning]:
             f'published tenant.* session setting can still be resident on the physical '
             f'backend handed to the next one -- this fails open, not closed.',
             hint=(
-                "Configure the pooler's reset query to clear session state between "
-                'clients (pgbouncer: server_reset_query = DISCARD ALL). See the '
+                'Set GUITARS_TRANSACTION_POOLING = True. pgbouncer skips '
+                'server_reset_query = DISCARD ALL in transaction mode unless '
+                'server_reset_query_always is on. See the '
                 '"Connection pooling" section of docs/tenancy.md.'
             ),
             id=POOLING_ID,
+        )
+    ]
+
+
+def check_pooled_server_side_cursors(app_configs, **kwargs) -> list[Warning]:
+    """Warn when ``GUITARS_TRANSACTION_POOLING`` meets server-side cursors: ``iterator()`` outside a
+    transaction fetches by name from whichever backend it is handed, and the name is not unique
+    across processes, so it can read a cursor another tenant's client left there."""
+    if not getattr(settings, 'GUITARS_TRANSACTION_POOLING', False):
+        return []
+    if not any(tenant_spec(model) for model in _candidate_models(app_configs)):
+        return []
+    flagged = sorted(
+        alias
+        for alias in connections
+        if connections[alias].vendor == 'postgresql'
+        and not connections[alias].settings_dict.get('DISABLE_SERVER_SIDE_CURSORS')
+    )
+    if not flagged:
+        return []
+    return [
+        Warning(
+            f'GUITARS_TRANSACTION_POOLING is on, but server-side cursors are enabled for '
+            f'{", ".join(flagged)}. An iterator() outside a transaction declares its cursor on '
+            f'one pooled backend and fetches from another, which fails, or reads a cursor of '
+            f'the same name that another client left there.',
+            hint=(
+                "Set 'DISABLE_SERVER_SIDE_CURSORS': True on each alias that goes through the "
+                'pooler, and silence this for one that does not.'
+            ),
+            id=POOLED_CURSORS_ID,
         )
     ]
 
@@ -175,3 +223,4 @@ def register_checks() -> None:
     register(check_guitar_models_have_a_tenant)
     register(check_migrate_bypasses_tenancy)
     register(check_pooling_leaks_tenant_gucs)
+    register(check_pooled_server_side_cursors)

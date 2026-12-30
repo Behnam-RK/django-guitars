@@ -5,6 +5,7 @@
 import pytest
 from django.apps import apps as django_apps
 from django.core.management.commands.migrate import Command as DjangoMigrate
+from django.db import connections
 from django.test import override_settings
 
 from guitars.tenancy import TenantEnforcement
@@ -12,8 +13,11 @@ from guitars.tenancy.checks import (
     AUTOFILL_ID,
     ENFORCE_ID,
     MIGRATE_OVERRIDE_ID,
+    POOLED_CURSORS_ID,
     POOLING_ID,
+    POOLING_SETTING_ID,
     check_migrate_bypasses_tenancy,
+    check_pooled_server_side_cursors,
     check_pooling_leaks_tenant_gucs,
     check_tenancy_settings,
 )
@@ -188,7 +192,10 @@ class TestPoolingCheck:
         assert _ids(warnings) == {POOLING_ID}
         assert 'default' in warnings[0].msg
         assert 'DISABLE_SERVER_SIDE_CURSORS' in warnings[0].msg
-        assert 'DISCARD ALL' in warnings[0].hint
+        assert 'GUITARS_TRANSACTION_POOLING' in warnings[0].hint
+        assert 'server_reset_query_always' in warnings[0].hint
+        with override_settings(GUITARS_TRANSACTION_POOLING=True):
+            assert check_pooling_leaks_tenant_gucs(None) == []
 
     def test_options_pool_alone_is_not_reported(self, monkeypatch):
         """Django's own psycopg connection pool -- proven safe by
@@ -262,3 +269,44 @@ class TestPoolingCheck:
         assert 'have' in warnings[0].msg  # plural wording when more than one alias flagged
         for alias in databases:
             assert alias in warnings[0].msg
+
+
+class TestTransactionPoolingSetting:
+    @pytest.mark.parametrize('value', ['', 'False', None, 1])
+    def test_a_non_bool_is_an_error(self, value):
+        with override_settings(GUITARS_TRANSACTION_POOLING=value):
+            assert _ids(check_tenancy_settings(None)) == {POOLING_SETTING_ID}
+
+    @pytest.mark.parametrize('value', [True, False])
+    def test_a_bool_passes(self, value):
+        with override_settings(GUITARS_TRANSACTION_POOLING=value):
+            assert check_tenancy_settings(None) == []
+
+
+class TestPooledServerSideCursors:
+    def test_silent_in_the_default_mode(self):
+        assert check_pooled_server_side_cursors(None) == []
+
+    def test_an_alias_that_leaves_them_on_is_named(self, monkeypatch):
+        """And a non-PostgreSQL alias, which has none, is not."""
+        monkeypatch.setitem(
+            connections['default'].settings_dict, 'DISABLE_SERVER_SIDE_CURSORS', True
+        )
+        with override_settings(GUITARS_TRANSACTION_POOLING=True):
+            warnings = check_pooled_server_side_cursors(None)
+
+        assert _ids(warnings) == {POOLED_CURSORS_ID}
+        assert 'pooled, secondary.' in warnings[0].msg
+
+    def test_silent_when_every_alias_disables_them(self, monkeypatch):
+        for alias in ('default', 'secondary', 'pooled'):
+            monkeypatch.setitem(
+                connections[alias].settings_dict, 'DISABLE_SERVER_SIDE_CURSORS', True
+            )
+        with override_settings(GUITARS_TRANSACTION_POOLING=True):
+            assert check_pooled_server_side_cursors(None) == []
+
+    def test_silent_when_the_scoped_apps_have_no_tenanted_model(self):
+        guitars_app = django_apps.get_app_config('guitars')
+        with override_settings(GUITARS_TRANSACTION_POOLING=True):
+            assert check_pooled_server_side_cursors([guitars_app]) == []

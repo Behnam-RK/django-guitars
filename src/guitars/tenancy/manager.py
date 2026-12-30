@@ -8,6 +8,7 @@ from django.db import models
 
 from .querysets import _guarded_queryset_class, _untenanted_queryset_class
 from .scope import MULTI_VALUE_TYPES, get_tenant, is_bypassed
+from .spec import DECLARED_DIMENSIONS
 
 
 __all__ = ['TenantedManagerBase', 'tenanted_manager']
@@ -40,6 +41,7 @@ def tenanted_manager(
     if isinstance(_manager_class, models.Manager):
         _manager_class = type(_manager_class)
     required = set(dimensions)
+    DECLARED_DIMENSIONS.update(required)
     if autofill and any('__' in lookup for lookup in dimensions.values()):
         multi_hop = sorted(lookup for lookup in dimensions.values() if '__' in lookup)
         raise TypeError(

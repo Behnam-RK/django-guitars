@@ -97,7 +97,7 @@ Not application-facing, but reachable directly if needed:
 
 ## Settings
 
-All eight `GUITARS_*` settings, plus two related, non-`GUITARS_`-prefixed
+All eleven `GUITARS_*` settings, plus two related, non-`GUITARS_`-prefixed
 settings the enforcement generator reads:
 
 | Setting | Default | Effect |
@@ -109,6 +109,7 @@ settings the enforcement generator reads:
 | `GUITARS_TENANT_POLICIES` | `True` | `False` keeps the Python layer and leaves the database alone. |
 | `GUITARS_RLS_FORCE` | `True` | `False` ships policies inert, for a staged retrofit; `makeguitarmigrations --force-rls` lands `FORCE` later. |
 | `GUITARS_RLS_EXEMPT_ROLES` | `[]` | Roles granted a `SELECT`-only exemption policy, guarded on the role existing. |
+| `GUITARS_TRANSACTION_POOLING` | `False` | `True` publishes the scope transaction-locally only, wrapping a statement outside `atomic()` in its own transaction; a non-boolean is `guitars.tenancy.E004`. See [connection pooling](connection-pooling.md). |
 | `GUITARS_AUTO_MAKE_MIGRATIONS` | `True` | `False` disables the `makemigrations` override's enforcement step; use the standalone `makeguitarmigrations` instead. |
 | `GUITARS_CASCADE_GUARD` | `True` | `False` retires the insert-side guard on every cascade child, which archives a child created or re-pointed under an archived parent; see [soft deletion](soft-deletion.md). |
 | `GUITARS_DELETE_FAST_PATH` | `True` | `False` makes `.delete()` always run Django's collector; a non-boolean is `guitars.E004`. See [soft_delete()](soft-delete-api.md). |

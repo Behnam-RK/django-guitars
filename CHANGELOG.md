@@ -10,6 +10,12 @@ Full history and diffs: [GitHub releases](https://github.com/Behnam-RK/django-gu
 
 ## [Unreleased]
 
+## [2.23.1] - 2026-12-30
+
+### Fixed
+
+- **A tenant scope could outlive the transaction it was published in, so the next statement ran under an earlier scope of the same connection** ([#95](https://github.com/Behnam-RK/django-guitars/issues/95)). It failed open, for reads and writes, when the transaction ended in a way the publisher did not see: `connection.commit()` or `rollback()` by hand after `set_autocommit(False)`, or a `COMMIT` or `ROLLBACK` sent as a `psycopg.sql` object or a template string inside `atomic()`. Under `set_autocommit(False)` every statement now publishes its scope, one extra round trip each; driver objects are now read. Code that uses only `atomic()` with autocommit on, and sends its SQL as text, was not affected and is unchanged. With `GUITARS_TRANSACTION_POOLING` on, neither happened.
+
 ## [2.23.0] - 2026-12-30
 
 ### Added
@@ -524,7 +530,8 @@ First stable release. **BREAKING:** the instrument ladder shifted down one rung 
 
 - Added: initial release — `SetarModel`, `GuitarModel`, `SoftDeletableModel`, `DisableSignals`, `makeguitarmigrations`.
 
-[Unreleased]: https://github.com/Behnam-RK/django-guitars/compare/v2.23.0...HEAD
+[Unreleased]: https://github.com/Behnam-RK/django-guitars/compare/v2.23.1...HEAD
+[2.23.1]: https://github.com/Behnam-RK/django-guitars/releases/tag/v2.23.1
 [2.23.0]: https://github.com/Behnam-RK/django-guitars/releases/tag/v2.23.0
 [2.22.0]: https://github.com/Behnam-RK/django-guitars/releases/tag/v2.22.0
 [2.21.0]: https://github.com/Behnam-RK/django-guitars/releases/tag/v2.21.0

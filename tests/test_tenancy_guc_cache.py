@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from contextlib import nullcontext
 
 import pytest
 from django.db import DatabaseError, connection, transaction
 from django.test.utils import CaptureQueriesContext
+from psycopg import sql as driver_sql
 
 from guitars.gucs import guc_name
 from guitars.tenancy import guc
@@ -468,3 +470,46 @@ def test_a_later_transaction_republishes(transactional_db):
             assert _published() == str(label.pk)
         with transaction.atomic():
             assert _published() == str(label.pk)
+
+
+class TestATransactionEndedOutOfSight:
+    """What ends the transaction is not a statement the publisher can read, yet it reverts the
+    publish made in it, back to the scope an earlier statement left at session level."""
+
+    @pytest.fixture
+    def earlier_scope(self, transactional_db, tenants):
+        with tenant(label=tenants.b):
+            assert _published() == str(tenants.b.pk)
+        yield tenants
+        connection.close()
+
+    @pytest.mark.parametrize('in_atomic', [True, False])
+    @pytest.mark.parametrize('end', ['commit', 'rollback'])
+    def test_by_hand_with_autocommit_off(self, earlier_scope, in_atomic, end):
+        connection.set_autocommit(False)
+        with tenant(label=earlier_scope.a):
+            for _ in range(2):
+                with transaction.atomic() if in_atomic else nullcontext():
+                    assert _published() == str(earlier_scope.a.pk)
+                getattr(connection, end)()
+
+    @pytest.mark.parametrize('end', ['COMMIT', 'ROLLBACK'])
+    @pytest.mark.parametrize('form', ['text', 'object', 'template', 'unreadable'])
+    def test_by_a_driver_object(self, earlier_scope, form, end):
+        if form == 'object':
+            end = driver_sql.SQL(end)
+        elif form == 'template':
+            end = pytest.importorskip('string.templatelib').Template(end)
+        elif form == 'unreadable':
+            end = bytearray(end, 'ascii')  # psycopg runs any buffer
+        with tenant(label=earlier_scope.a), transaction.atomic():
+            assert _published() == str(earlier_scope.a.pk)
+            execute(end)
+            assert _published() == str(earlier_scope.a.pk)
+
+    def test_a_block_that_commits_itself_still_publishes_once(self, earlier_scope):
+        with tenant(label=earlier_scope.a), transaction.atomic():
+            with CaptureQueriesContext(connection) as queries:
+                _published()
+                _published()
+        assert sum('set_config' in query['sql'] for query in queries) == 1

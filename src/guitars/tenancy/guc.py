@@ -202,17 +202,20 @@ def _aborted_transaction(exc: BaseException) -> bool:
     return any(_sqlstate(link) == _ABORTED_SQLSTATE for link in _walk_chain(exc))
 
 
+def _ends_in_sight(connection: BaseDatabaseWrapper) -> bool:
+    """Whether what reverts a publish made now is something we see. Under ``set_autocommit(False)``
+    it is not: a ``commit()`` or ``rollback()`` by hand sends no statement through a wrapper."""
+    if connection.in_atomic_block:
+        return connection.commit_on_exit  # False for an atomic() inside a manual transaction
+    return connection.autocommit and not _pooled()
+
+
 def _ensure(connection: BaseDatabaseWrapper) -> None:
     if connection.vendor != 'postgresql':
         return
     state = desired_state()
     cached = getattr(connection, _CACHE, None)
-    if _pooled() and not (connection.in_atomic_block and connection.commit_on_exit):
-        # Only an atomic() that commits its own transaction vouches for a SET LOCAL. Under
-        # set_autocommit(False) a manual commit() ends it, sends no statement we see, and leaves
-        # the marker's hook registered.
-        cached = None
-    if cached is not None:
+    if cached is not None and _ends_in_sight(connection):
         cached_state, cached_fingerprint, marker = cached
         if (
             cached_state == state
@@ -294,9 +297,7 @@ def _text(sql: object) -> str | None:
 
 def _readable(connection: BaseDatabaseWrapper, sql: object) -> object:
     """*sql* with a driver object (``psycopg.sql``, ``t'...'``) rendered, so that a ``BEGIN`` or
-    ``COMMIT`` in one is recognised. Only in pooled mode: the default mode has never read them."""
-    if connection.vendor != 'postgresql' or not _pooled():
-        return sql
+    ``COMMIT`` in one is recognised."""
     as_string = getattr(sql, 'as_string', None)
     if type(sql).__module__ == 'string.templatelib':  # pragma: no cover - needs Python 3.14
         from psycopg import sql as driver_sql  # noqa: PLC0415 - optional: psycopg2 has none
@@ -416,8 +417,8 @@ def _wrapper(
         ) from exc
     finally:
         # In ``finally``: a stale cache fails open, one extra republish does not.
-        # Pooled, one that still cannot be read may have ended the transaction.
-        if not syncing and (_reverts_a_set(text) or (_text(text) is None and _pooled())):
+        # One that still cannot be read may have ended the transaction.
+        if not syncing and (_reverts_a_set(text) or _text(text) is None):
             _distrust(connection)
 
 

@@ -18,7 +18,7 @@ Outside a transaction the publisher sets `tenant.*` at session level and caches 
 - **Why clear every declared dimension?** A new connection cannot remember what another client left. In a rollout the old processes still publish at session level.
 - **Why not `atomic()`?** It finds the connection by alias. `_nodb_cursor`, which creates test databases, runs on a connection whose alias is not registered.
 - **Why ask the driver for the transaction status?** Django does not see a raw `BEGIN`. Wrapping the statements after one would commit each of them separately, silently.
-- **Why re-run on SQLSTATE 25001 rather than list the statements?** PostgreSQL refuses `VACUUM` and its like before doing anything, and knows the list for its own version. None of them is subject to a row policy. Only the error itself and its cause are read, never `__context__`, or an unrelated failure raised while handling a 25001 would run twice.
+- **Why re-run on SQLSTATE 25001 rather than list the statements?** PostgreSQL refuses `VACUUM` and its like before doing anything, and knows the list for its own version. None of them is subject to a row policy. Only a lone statement is re-run: `SET TRANSACTION` is refused with the same code, and an `UPDATE` behind it in the same string would run unscoped. Only the error itself and its cause are read, never `__context__`, or an unrelated failure raised while handling a 25001 would run twice.
 - **Why not a multi-statement string?** It needs client-side parameter binding, and changes what the cursor returns.
 - **Strongest objection.** Three extra round trips per statement in autocommit. `atomic()` round a group of statements brings that back to one publish per transaction.
 

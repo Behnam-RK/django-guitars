@@ -263,6 +263,30 @@ class TestAStatementThatRefusesATransaction:
             with pytest.raises(DatabaseError, match='does not exist'):
                 cursor.execute('DROP DATABASE guitars_no_such_database')
 
+    @pytest.mark.parametrize('form', ['string', 'procedure'])
+    def test_a_refusal_that_carries_data_statements_is_raised(self, pooled, form):
+        """``SET TRANSACTION`` is refused with the same SQLSTATE, after the publish. Sent again
+        bare, what follows it would run under whatever the last client left."""
+        body = (
+            'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; '
+            f"UPDATE {Release._meta.db_table} SET title = 'leaked'"
+        )
+        if form == 'procedure':
+            execute(
+                'CREATE OR REPLACE PROCEDURE guitars_probe() LANGUAGE plpgsql '
+                f'AS $$ BEGIN {body}; END $$'
+            )
+            body = 'CALL guitars_probe()'
+        _leave_behind(label=pooled.b.pk)
+
+        try:
+            with pytest.raises(DatabaseError, match='must be called before any query'):
+                execute(body)
+            with tenancy_bypassed():
+                assert not Release.objects.filter(title='leaked').exists()
+        finally:
+            execute('DROP PROCEDURE IF EXISTS guitars_probe()')
+
     def test_an_older_refusal_does_not_rerun_an_unrelated_failure(self, pooled):
         """Handling a 25001 puts it in the next error's ``__context__``."""
         with _issued() as attempts:

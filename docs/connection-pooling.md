@@ -4,7 +4,7 @@ With `GUITARS_TRANSACTION_POOLING = True` the tenant scope never outlives the tr
 
 - **It costs three extra round trips per statement outside `atomic()`.** Group statements in `atomic()`, or set `ATOMIC_REQUESTS`.
 - **Set `DISABLE_SERVER_SIDE_CURSORS = True` on the alias too**, as Django asks for this mode; `guitars.tenancy.W003` warns when it is missing. An `iterator()` outside a transaction otherwise fetches from a backend that does not hold its cursor.
-- **A statement that refuses a transaction block** (`VACUUM`, `CREATE DATABASE`, `CREATE INDEX CONCURRENTLY`) is refused by PostgreSQL before it does anything and is then sent bare, unscoped. A procedure that commits (`CALL`) fails instead: run it on a direct connection.
+- **A statement that refuses a transaction block** (`VACUUM`, `CREATE DATABASE`, `CREATE INDEX CONCURRENTLY`) is refused by PostgreSQL before it does anything and is then sent bare, unscoped, if it is a single statement passed as text. A procedure that commits (`CALL`) fails instead: run it on a direct connection.
 - **What never reaches an execute wrapper is not published for**, in either mode: `cursor.copy()`, `cursor.stream()`, `cursor.callproc()`, and whatever follows a `COMMIT` in one multi-statement string. Run a statement in the same `atomic()` first.
 - **Only the tenant settings are covered.** Your own session state (`SET`, `pg_advisory_lock`, `LISTEN`) is as unsafe behind such a pooler as without guitars.
 

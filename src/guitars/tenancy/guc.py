@@ -306,13 +306,17 @@ def _reverts_a_set(sql: object) -> bool:
     return ';' in body and _ENDS_ONE_WORD.search(body) is not None
 
 
-def _opens_a_transaction(sql: object) -> bool:
-    """Whether *sql* is a lone ``BEGIN``/``START TRANSACTION``. With more behind it, it reads or
-    writes too, and has to be published for like any other statement."""
+def _lone_statement(sql: object) -> str | None:
+    """*sql* as text if it is one statement, else ``None``: with more behind it, or unreadable, it
+    may read or write rows whatever its first word says. A quoted ``;`` counts, the safe way."""
     sql = _text(sql)
-    if sql is None or _word(sql, 0)[0] not in {'BEGIN', 'START'}:
-        return False
-    return ';' not in sql.rstrip().rstrip(';')
+    return None if sql is None or ';' in sql.rstrip().rstrip(';') else sql
+
+
+def _opens_a_transaction(sql: object) -> bool:
+    """Whether *sql* is a lone ``BEGIN``/``START TRANSACTION``."""
+    sql = _lone_statement(sql)
+    return sql is not None and _word(sql, 0)[0] in {'BEGIN', 'START'}
 
 
 def _needs_own_transaction(connection: BaseDatabaseWrapper, sql: object) -> bool:
@@ -338,10 +342,10 @@ def _refuses_a_transaction(exc: BaseException) -> bool:
 
 
 def _in_own_transaction(
-    connection: BaseDatabaseWrapper, statement: Callable[[], object]
+    connection: BaseDatabaseWrapper, sql: object, statement: Callable[[], object]
 ) -> object:
-    """Run *statement* in a short transaction carrying the frame. Not ``atomic()``: it looks the
-    connection up by alias, and Django's ``_nodb_cursor`` runs on one that is not registered."""
+    """Run *statement*, which sends *sql*, in a short transaction carrying the frame. Not
+    ``atomic()``: it finds the connection by alias, and ``_nodb_cursor``'s is not registered."""
     state = desired_state()  # first: a refused value must not leave a transaction open
     _issue(connection, 'BEGIN')
     try:
@@ -353,12 +357,13 @@ def _in_own_transaction(
             _issue(connection, 'ROLLBACK')
         except Exception:  # noqa: BLE001 - as atomic() does: drop it, and raise the first error
             connection.close()
-        if not _refuses_a_transaction(exc):
+        if not _refuses_a_transaction(exc) or _lone_statement(sql) is None:
             raise
     else:
         return result
     # VACUUM, CREATE DATABASE, CREATE INDEX CONCURRENTLY: refused before doing anything, and none
-    # is subject to a row policy. PostgreSQL says which they are, so no list here can go stale.
+    # is subject to a row policy. PostgreSQL says which they are, so no list here can go stale. Not
+    # a string of several: SET TRANSACTION is refused alike, and what follows it would run unscoped.
     return statement()
 
 
@@ -373,7 +378,7 @@ def _wrapper(
     if not (syncing or own_transaction):
         _ensure(connection)
     try:
-        return _in_own_transaction(connection, statement) if own_transaction else statement()
+        return _in_own_transaction(connection, sql, statement) if own_transaction else statement()
     except Exception as exc:
         violation = _rls_violation(exc)
         if violation is None:

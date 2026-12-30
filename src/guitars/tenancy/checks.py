@@ -194,12 +194,12 @@ def check_pooled_server_side_cursors(app_configs, **kwargs) -> list[Warning]:
         return []
     if not any(tenant_spec(model) for model in _candidate_models(app_configs)):
         return []
-    flagged = sorted(
-        alias
-        for alias in connections
-        if connections[alias].vendor == 'postgresql'
-        and not connections[alias].settings_dict.get('DISABLE_SERVER_SIDE_CURSORS')
-    )
+    # An explicit False declares an alias that bypasses the pooler; Django never fills it in.
+    flagged = []
+    for alias in sorted(connections):
+        disabled = connections[alias].settings_dict.get('DISABLE_SERVER_SIDE_CURSORS')
+        if connections[alias].vendor == 'postgresql' and not disabled and disabled is not False:
+            flagged.append(alias)
     if not flagged:
         return []
     return [
@@ -210,7 +210,7 @@ def check_pooled_server_side_cursors(app_configs, **kwargs) -> list[Warning]:
             f'the same name that another client left there.',
             hint=(
                 "Set 'DISABLE_SERVER_SIDE_CURSORS': True on each alias that goes through the "
-                'pooler, and silence this for one that does not.'
+                'pooler, and an explicit False on one that connects directly.'
             ),
             id=POOLED_CURSORS_ID,
         )

@@ -15,7 +15,7 @@ Full history and diffs: [GitHub releases](https://github.com/Behnam-RK/django-gu
 ### Added
 
 - **`GUITARS_TRANSACTION_POOLING` (default `False`), for a deployment behind a pooler in transaction mode** (pgbouncer `pool_mode = transaction`, Cloud SQL Managed Connection Pooling; [ADR 0045](docs/adr/0045-a-statement-outside-a-transaction-brings-its-own.md)). Outside a transaction the tenant scope is published at session level, and such a pooler hands the backend to another client with it still set, so a query could read or write under another client's tenant or its bypass. With the setting on, nothing is published at session level: a statement outside `atomic()` runs in its own short transaction carrying its scope, one with no scope included, and every publish clears each dimension any model declares, so a leftover from a client without the setting is not read either. It costs three extra round trips per statement outside `atomic()`. Off, nothing changes.
-- `guitars.tenancy.E004` (the setting is not a bool) and `guitars.tenancy.W003` (the setting is on and an alias leaves server-side cursors enabled).
+- `guitars.tenancy.E004` (the setting is not a bool) and `guitars.tenancy.W003` (the setting is on and an alias does not say whether server-side cursors are disabled; an explicit `'DISABLE_SERVER_SIDE_CURSORS': False` declares an alias that bypasses the pooler).
 
 ### Fixed
 

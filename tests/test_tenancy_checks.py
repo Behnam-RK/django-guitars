@@ -306,6 +306,18 @@ class TestPooledServerSideCursors:
         with override_settings(GUITARS_TRANSACTION_POOLING=True):
             assert check_pooled_server_side_cursors(None) == []
 
+    def test_an_explicit_false_declares_a_direct_alias(self, monkeypatch):
+        """Only that alias goes quiet. ``None`` declares nothing, so it is still named."""
+        for alias, value in (('default', None), ('secondary', False)):
+            monkeypatch.setitem(
+                connections[alias].settings_dict, 'DISABLE_SERVER_SIDE_CURSORS', value
+            )
+        with override_settings(GUITARS_TRANSACTION_POOLING=True):
+            warnings = check_pooled_server_side_cursors(None)
+
+        assert _ids(warnings) == {POOLED_CURSORS_ID}
+        assert 'default, pooled.' in warnings[0].msg
+
     def test_silent_when_the_scoped_apps_have_no_tenanted_model(self):
         guitars_app = django_apps.get_app_config('guitars')
         with override_settings(GUITARS_TRANSACTION_POOLING=True):

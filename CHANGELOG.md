@@ -524,7 +524,7 @@ First stable release. **BREAKING:** the instrument ladder shifted down one rung 
 
 - Added: initial release — `SetarModel`, `GuitarModel`, `SoftDeletableModel`, `DisableSignals`, `makeguitarmigrations`.
 
-[Unreleased]: https://github.com/Behnam-RK/django-guitars/compare/v2.22.0...HEAD
+[Unreleased]: https://github.com/Behnam-RK/django-guitars/compare/v2.23.0...HEAD
 [2.23.0]: https://github.com/Behnam-RK/django-guitars/releases/tag/v2.23.0
 [2.22.0]: https://github.com/Behnam-RK/django-guitars/releases/tag/v2.22.0
 [2.21.0]: https://github.com/Behnam-RK/django-guitars/releases/tag/v2.21.0

@@ -293,10 +293,16 @@ def _text(sql: object) -> str | None:
 
 
 def _readable(connection: BaseDatabaseWrapper, sql: object) -> object:
-    """*sql* with a driver object (``psycopg.sql``) rendered, so that a ``BEGIN`` or ``COMMIT`` in
-    one is recognised. Only in pooled mode: the default mode has never read them."""
+    """*sql* with a driver object (``psycopg.sql``, ``t'...'``) rendered, so that a ``BEGIN`` or
+    ``COMMIT`` in one is recognised. Only in pooled mode: the default mode has never read them."""
+    if connection.vendor != 'postgresql' or not _pooled():
+        return sql
     as_string = getattr(sql, 'as_string', None)
-    if as_string is None or connection.vendor != 'postgresql' or not _pooled():
+    if type(sql).__module__ == 'string.templatelib':  # pragma: no cover - needs Python 3.14
+        from psycopg import sql as driver_sql  # noqa: PLC0415 - optional: psycopg2 has none
+
+        as_string = functools.partial(driver_sql.as_string, sql)
+    if as_string is None:
         return sql
     with connection.wrap_database_errors:
         return as_string(connection.connection)
@@ -410,7 +416,7 @@ def _wrapper(
         ) from exc
     finally:
         # In ``finally``: a stale cache fails open, one extra republish does not.
-        # Pooled, one that cannot be read (a template string) may have ended the transaction.
+        # Pooled, one that still cannot be read may have ended the transaction.
         if not syncing and (_reverts_a_set(text) or (_text(text) is None and _pooled())):
             _distrust(connection)
 

@@ -191,6 +191,18 @@ class TestInsideATransaction:
 
             assert scalar(f'SELECT title FROM {Release._meta.db_table}') == before
 
+    @pytest.mark.parametrize('opener', ['BEGIN', 'BEGIN; SELECT 1'])
+    def test_a_template_string_opens_one_too(self, pooled, opener):
+        """``t'BEGIN'``: psycopg runs a template string, which has no ``as_string()``."""
+        template = pytest.importorskip('string.templatelib').Template
+        with tenant(label=pooled.a):
+            execute(template(opener))
+            assert _status() == _INTRANS
+            Release.objects.create(title='discarded')
+            execute('ROLLBACK')
+
+            assert scalar(_COUNT) == 1
+
     def test_a_commit_as_a_driver_object_ends_the_published_scope(self, pooled):
         _leave_behind(bypass='on')
         with transaction.atomic():
@@ -198,8 +210,7 @@ class TestInsideATransaction:
             execute(driver_sql.SQL('COMMIT'))
             assert scalar(_COUNT) == 0
 
-    def test_a_commit_nothing_can_read_ends_it_too(self, pooled):
-        """``t'COMMIT'``: psycopg runs a template string, which has no ``as_string()``."""
+    def test_a_commit_as_a_template_string_ends_it_too(self, pooled):
         template = pytest.importorskip('string.templatelib').Template
         _leave_behind(bypass='on')
         with transaction.atomic():

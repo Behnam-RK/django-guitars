@@ -57,7 +57,8 @@ _ABORTED_SQLSTATE = '25P02'
 # SQLSTATE 25001 active_sql_transaction -- "VACUUM cannot run inside a transaction block".
 _REFUSES_A_TRANSACTION_SQLSTATE = '25001'
 
-# libpq's PQTRANS_INTRANS and PQTRANS_INERROR, which psycopg and psycopg2 both report.
+# libpq's PQTRANS_IDLE, then _INTRANS and _INERROR, which psycopg and psycopg2 both report.
+_IDLE = 0
 _IN_TRANSACTION = frozenset({2, 3})
 
 
@@ -168,7 +169,14 @@ def _publish(connection: BaseDatabaseWrapper, state: dict[str, str]) -> None:
     for name, value in updates.items():
         params += [name, value, is_local]
 
-    _issue(connection, f'SELECT {fragments}', params)  # noqa: S608 - fixed fragments, bound params
+    publish = functools.partial(_issue, connection, f'SELECT {fragments}', params)  # noqa: S608 - fixed fragments, bound params
+    publish()
+    if is_local and connection.connection.info.transaction_status == _IDLE:  # pragma: no cover
+        # psycopg2 only, by tests/test_psycopg2.py: after a raw COMMIT it believes its transaction
+        # is still open and starts none, so the SET LOCAL is gone already. Its own rollback(), of
+        # nothing, corrects that, and the next statement opens one as the connection is configured.
+        connection.connection.rollback()
+        publish()
     # Never forgotten: a clear is undone by a rollback of a transaction Django cannot see (a raw
     # BEGIN), and only the name says what to clear then. Dimension names are model field names.
     setattr(connection, _NAMES, getattr(connection, _NAMES, frozenset()) | updates.keys())

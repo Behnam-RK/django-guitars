@@ -10,7 +10,7 @@ The tenant policy reads `tenant.*` session settings that the execute wrapper pub
 
 ## Decision
 
-The key is only whether a transaction is open, plus the transaction marker. The cache is **distrusted** after any statement that begins `ROLLBACK`, `ABORT`, `COMMIT` or `END` (`... PREPARED` excluded), and after a multi-statement string containing one. Driver objects (`psycopg.sql`, `t'...'`) are rendered to be read, and one that cannot be is distrusted (2.23.1). Under `set_autocommit(False)` the cache is not used at all: `connection.commit()` and `rollback()` send no statement (2.23.1). Every republish clears every dimension ever published on the connection, not only the last frame's. The matcher is a linear scanner (`_reverts_a_set`), not a regex.
+The key is only whether a transaction is open, plus the transaction marker. The cache is **distrusted** after any statement that begins `ROLLBACK`, `ABORT`, `COMMIT` or `END` (`... PREPARED` excluded), and after a multi-statement string containing one. Driver objects (`psycopg.sql`, `t'...'`) are rendered to be read, and one that cannot be is distrusted (2.23.1). Under `set_autocommit(False)`, or after a raw `BEGIN` outside `atomic()`, the cache is neither read nor written: `connection.commit()` and `rollback()` send no statement, and an entry written there would be trusted again once autocommit is back on (2.23.1). Every republish clears every dimension ever published on the connection, not only the last frame's. The matcher is a linear scanner (`_reverts_a_set`), not a regex.
 
 ## Why
 
@@ -21,7 +21,7 @@ The key is only whether a transaction is open, plus the transaction marker. The 
 
 ## Consequences
 
-**Accepted costs.** Every statement republishes under `set_autocommit(False)`. The scanner must be kept in step with PostgreSQL's transaction-ending syntax.
+**Accepted costs.** Every statement republishes under `set_autocommit(False)` or a raw `BEGIN`. The scanner must be kept in step with PostgreSQL's transaction-ending syntax.
 
 **Reversibility.** Restoring the savepoint ids in the key is a one-line change that costs the round trips back; nothing stored depends on it. Do not remove the distrust: it is what keeps the key from failing open.
 

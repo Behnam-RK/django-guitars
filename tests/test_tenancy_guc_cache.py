@@ -496,6 +496,29 @@ class TestATransactionEndedOutOfSight:
                     assert _published() == str(earlier_scope.a.pk)
                 getattr(connection, end)()
 
+    @pytest.mark.parametrize('in_atomic', [True, False])
+    @pytest.mark.parametrize('end', ['commit', 'rollback'])
+    def test_by_hand_before_autocommit_is_back_on(self, earlier_scope, in_atomic, end):
+        """The usual ``finally: set_autocommit(True)``: what was published before it is no more
+        to be trusted after it."""
+        with tenant(label=earlier_scope.a):
+            connection.set_autocommit(False)
+            with transaction.atomic() if in_atomic else nullcontext():
+                assert _published() == str(earlier_scope.a.pk)
+            getattr(connection, end)()
+            connection.set_autocommit(True)
+
+            assert _published() == str(earlier_scope.a.pk)
+
+    @pytest.mark.parametrize('end', ['commit', 'rollback'])
+    def test_by_hand_after_a_raw_begin(self, earlier_scope, end):
+        execute('BEGIN')  # before the scope opens, whose publish is then inside
+        with tenant(label=earlier_scope.a):
+            assert _published() == str(earlier_scope.a.pk)
+            getattr(connection, end)()
+
+            assert _published() == str(earlier_scope.a.pk)
+
     @pytest.mark.parametrize('end', ['COMMIT', 'ROLLBACK'])
     @pytest.mark.parametrize('form', ['text', 'object', 'template', 'unreadable'])
     def test_by_a_driver_object(self, earlier_scope, form, end):

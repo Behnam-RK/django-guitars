@@ -172,8 +172,8 @@ def _publish(connection: BaseDatabaseWrapper, state: dict[str, str]) -> None:
     # Never forgotten: a clear is undone by a rollback of a transaction Django cannot see (a raw
     # BEGIN), and only the name says what to clear then. Dimension names are model field names.
     setattr(connection, _NAMES, getattr(connection, _NAMES, frozenset()) | updates.keys())
-    if pooled and not connection.in_atomic_block:
-        # Local to a transaction Django cannot see, so nothing would say when it ended.
+    if not _ends_in_sight(connection):
+        # Nothing would say when it is reverted, not even once autocommit is back on.
         setattr(connection, _CACHE, None)
         return
     # Registered only after the write landed, so a failed publish leaves no marker
@@ -206,10 +206,10 @@ def _aborted_transaction(exc: BaseException) -> bool:
 
 def _ends_in_sight(connection: BaseDatabaseWrapper) -> bool:
     """Whether what reverts a publish made now is something we see. Under ``set_autocommit(False)``
-    it is not: a ``commit()`` or ``rollback()`` by hand sends no statement through a wrapper."""
+    or a raw ``BEGIN`` it is not: a ``rollback()`` by hand sends no statement through a wrapper."""
     if connection.in_atomic_block:
         return connection.commit_on_exit  # False for an atomic() inside a manual transaction
-    return connection.autocommit and not _pooled()
+    return connection.autocommit and not _pooled() and not _in_transaction(connection)
 
 
 def _ensure(connection: BaseDatabaseWrapper) -> None:

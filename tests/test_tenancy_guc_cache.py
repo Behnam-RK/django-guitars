@@ -217,14 +217,16 @@ class TestTheMatcherNeverBacktracks:
     """It runs on every statement the wrapper sees, so a pattern that backtracks hangs the
     connection. A catastrophic one holds the GIL, so it is timed in a subprocess."""
 
-    @pytest.mark.parametrize('shape', ['leading', 'later', 'unclosed', 'nested'])
+    @pytest.mark.parametrize('shape', ['leading', 'later', 'unclosed', 'nested', 'dashes'])
     def test_many_comments_cost_next_to_nothing(self, shape):
         code = (
-            'from guitars.tenancy.guc import _reverts_a_set\n'
+            'from guitars.tenancy.guc import _lone_statement, _reverts_a_set\n'
             "sql = {'leading': '/* c */ ' * 2000 + 'SELECT 1',"
             " 'later': '/* a */ SELECT 1 ' + '/* c */ ' * 2000,"
             " 'unclosed': '/* ' + 'x ' * 20000,"
-            " 'nested': '/* ' * 2000 + '*/ ' * 2000 + 'SELECT 1'}[" + repr(shape) + "]\n"
+            " 'nested': '/* ' * 2000 + '*/ ' * 2000 + 'SELECT 1',"
+            " 'dashes': 'SELECT 1 ' + '- / ' * 20000 + '-- c; ' * 20000}[" + repr(shape) + "]\n"
+            "_lone_statement(sql + ';/* c; */' * 2000)\n"
             'print(_reverts_a_set(sql))'
         )
         done = subprocess.run(
@@ -261,7 +263,8 @@ class TestRollbackThroughOtherDoors:
 @pytest.mark.parametrize(
     'statement',
     ['COMMIT', 'COMMIT AND CHAIN', 'END', 'ROLLBACK', 'ABORT', 'ABORT AND CHAIN',
-     'ROLLBACK AND CHAIN', 'SELECT 1; ABORT', 'SELECT 1; COMMIT', 'SELECT 1; END'],
+     'ROLLBACK AND CHAIN', 'SELECT 1; ABORT', 'SELECT 1; COMMIT', 'SELECT 1; END',
+     '-- a carriage return ends a comment\rCOMMIT'],
 )
 def test_ending_the_transaction_in_raw_sql_republishes(transactional_db, statement):
     """Each undoes every ``SET LOCAL`` while Django still believes it is inside its block. Run in
@@ -294,7 +297,7 @@ class TestWhatIsNotARollback:
          'COMMIT AND CHAIN', 'END', 'ROLLBACK TO SAVEPOINT p', 'SELECT 1; ROLLBACK TO SAVEPOINT p',
          '; ROLLBACK TO SAVEPOINT p', "SET LOCAL x.y = 1; ROLLBACK TO SAVEPOINT p",
          'SELECT 1; ABORT', 'SELECT 1; ABORT WORK', 'SELECT 1; COMMIT', 'SELECT 1; END',
-         'SELECT 1; COMMIT AND CHAIN'],
+         'SELECT 1; COMMIT AND CHAIN', '-- x\rROLLBACK'],
     )
     def test_anything_that_ends_the_transaction_or_its_savepoint_counts(self, statement):
         """Each reverts every ``SET LOCAL``, ``AND CHAIN`` and a bare ``ROLLBACK`` included."""

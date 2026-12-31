@@ -313,6 +313,24 @@ class TestAStatementThatRefusesATransaction:
 
         assert _status() == _IDLE
 
+    @pytest.mark.parametrize(
+        'form',
+        [
+            '-- note; with a semicolon\n{};',
+            "-- don't; stop at a quote\n{};",
+            '/* a; /* nested; */ b; */ {}',
+            '{}; -- done; at last',
+        ],
+    )
+    def test_a_semicolon_in_a_comment_is_not_a_second_statement(self, pooled, form):
+        table = Band._meta.db_table
+        try:
+            execute(form.format(f'CREATE INDEX CONCURRENTLY guitars_probe ON {table} (name)'))
+
+            assert scalar("SELECT to_regclass('guitars_probe') IS NOT NULL")
+        finally:
+            execute('DROP INDEX IF EXISTS guitars_probe')
+
     def test_djangos_unregistered_connection(self, pooled):
         """``CREATE DATABASE`` for a test run goes through one, whose alias resolves to nothing."""
         with connection._nodb_cursor() as cursor:
@@ -322,7 +340,7 @@ class TestAStatementThatRefusesATransaction:
             with pytest.raises(DatabaseError, match='does not exist'):
                 cursor.execute('DROP DATABASE guitars_no_such_database')
 
-    @pytest.mark.parametrize('form', ['string', 'procedure'])
+    @pytest.mark.parametrize('form', ['string', 'after a carriage return', 'procedure'])
     def test_a_refusal_that_carries_data_statements_is_raised(self, pooled, form):
         """``SET TRANSACTION`` is refused with the same SQLSTATE, after the publish. Sent again
         bare, what follows it would run under whatever the last client left."""
@@ -336,6 +354,8 @@ class TestAStatementThatRefusesATransaction:
                 f'AS $$ BEGIN {body}; END $$'
             )
             body = 'CALL guitars_probe()'
+        elif form == 'after a carriage return':  # which ends a comment, as a newline does
+            body = f'-- x\r{body}'
         _leave_behind(label=pooled.b.pk)
 
         try:
@@ -365,6 +385,7 @@ class TestAStatementThatRefusesATransaction:
         ('BEGIN', True),
         (b'begin;', True),
         ('-- x\nSTART TRANSACTION READ ONLY', True),
+        ('-- x\rBEGIN', True),
         ('BEGIN; SELECT 1', True),
         ('SELECT 1; BEGIN', False),
         ('SELECT 1', False),
@@ -373,6 +394,32 @@ class TestAStatementThatRefusesATransaction:
 )
 def test_what_opens_a_transaction(sql, opens):
     assert guc._opens_a_transaction(sql) is opens
+
+
+@pytest.mark.parametrize(
+    ('sql', 'lone'),
+    [
+        ('SELECT 1', True),
+        (b'SELECT 1 ; ;\n', True),
+        ('-- a; b\nSELECT 1; /* c; */ ; -- d;', True),
+        ("SELECT ';'", False),  # the safe way
+        ("SELECT '--;'; -- after a quote", False),
+        ('SELECT 1; SELECT 2', False),
+        ('SELECT 1; -- c\nSELECT 2', False),
+        ('SELECT 1; -- c\rSELECT 2', False),
+        ('SELECT 1 /* c */; SELECT 2', False),
+        # What only looks like a comment, inside a quote, must not hide the second statement.
+        ("SELECT '--'; SELECT 2", False),
+        ("SELECT ';--'; SELECT 2", False),
+        ("SELECT '/*'; SELECT 2", False),
+        ('SELECT 1 AS ";/*"; SELECT 2', False),
+        ('SELECT $$;--$$; SELECT 2', False),
+        ('SELECT $a$--$a$; SELECT 2', False),
+        (object(), False),
+    ],
+)
+def test_what_is_a_lone_statement(sql, lone):
+    assert (guc._lone_statement(sql) is not None) is lone
 
 
 def test_another_vendor_is_left_alone(settings):

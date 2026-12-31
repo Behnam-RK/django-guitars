@@ -47,6 +47,8 @@ _ENDS_ONE = frozenset({'ROLLBACK', 'ABORT', 'COMMIT', 'END'})
 _ENDS_ONE_WORD = re.compile(
     r'\b(?:ROLLBACK|ABORT|COMMIT|END)\b', re.I
 )  # literals: no backtracking
+_ENDS_A_LINE = re.compile(r'[\r\n]')  # as PostgreSQL's scanner ends a ``--`` comment
+_COMMENT_SEMICOLON_OR_QUOTE = re.compile(r'--|/\*|[;\'"$]')
 
 # SQLSTATE 42501 insufficient_privilege -- what a WITH CHECK violation raises.
 _RLS_SQLSTATE = '42501'
@@ -261,8 +263,8 @@ def _skip_noise(sql: str, at: int) -> int:
         if sql[at].isspace():
             at += 1
         elif sql.startswith('--', at):
-            end = sql.find('\n', at)
-            at = size if end < 0 else end + 1
+            end = _ENDS_A_LINE.search(sql, at)
+            at = end.end() if end else size
         elif sql.startswith('/*', at):
             depth, at = 1, at + 2  # PostgreSQL nests them
             while at < size and depth:
@@ -325,9 +327,22 @@ def _reverts_a_set(sql: object) -> bool:
 
 def _lone_statement(sql: object) -> str | None:
     """*sql* as text if it is one statement, else ``None``: with more behind it, or unreadable, it
-    may read or write rows whatever its first word says. A quoted ``;`` counts, the safe way."""
+    may read or write rows whatever its first word says. A ``;`` in a comment does not count, but
+    past a quote every ``;`` does, the safe way: a literal like ``'--'`` may hide a real one."""
     sql = _text(sql)
-    return None if sql is None or ';' in sql.rstrip().rstrip(';') else sql
+    if sql is None:
+        return None
+    at = 0
+    while found := _COMMENT_SEMICOLON_OR_QUOTE.search(sql, at):
+        at = found.start()
+        if found[0] == ';':
+            while sql.startswith(';', at):
+                at = _skip_noise(sql, at + 1)
+            return sql if at == len(sql) else None
+        if found[0] in {"'", '"', '$'}:
+            return None if ';' in sql[at:].rstrip().rstrip(';') else sql
+        at = _skip_noise(sql, at)
+    return sql
 
 
 def _opens_a_transaction(sql: object) -> bool:

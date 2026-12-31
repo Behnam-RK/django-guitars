@@ -10,6 +10,16 @@ Full history and diffs: [GitHub releases](https://github.com/Behnam-RK/django-gu
 
 ## [Unreleased]
 
+## [2.23.1] - 2026-12-31
+
+### Fixed
+
+- **A tenant scope could outlive the transaction it was published in, so the next statement ran under an earlier scope of the same connection** ([#95](https://github.com/Behnam-RK/django-guitars/issues/95)). It failed open, for reads and writes, when the transaction ended in a way the publisher did not see: `connection.commit()` or `rollback()` by hand after `set_autocommit(False)` or a raw `BEGIN`, even once autocommit was back on, or a `COMMIT` or `ROLLBACK` sent as a `psycopg.sql` object or a template string inside `atomic()`. Under `set_autocommit(False)` or a raw `BEGIN` every statement now publishes its scope, one extra round trip each; driver objects are now read. Code that uses only `atomic()` with autocommit on, and sends its SQL as text, was affected only by the next three entries. With `GUITARS_TRANSACTION_POOLING` on, none of these happened on psycopg 3.
+- `SET TRANSACTION`, sent alone as the first statement of a transaction, no longer fails with "must be called before any query": the scope is published before the statement after it. Only that command is exempt: under `set_autocommit(False)` or a raw `BEGIN`, `SET transaction_isolation TO ...` is now always refused, where it worked if the scope was already published. Use `SET TRANSACTION`.
+- The first entry again, for a `COMMIT` or `ROLLBACK` in a string whose leading `--` comment ends in a bare carriage return. PostgreSQL ends the comment there; the publisher read on to the next newline and missed the statement.
+- **On psycopg2 only, any raw `COMMIT` or `ROLLBACK` inside `atomic()` lost the scope for the rest of the block**, with or without `GUITARS_TRANSACTION_POOLING`, and left the block without a transaction: each later statement was committed by itself. The block now gets a new transaction, as on psycopg 3, so what follows is committed or rolled back with it.
+- **With `GUITARS_TRANSACTION_POOLING` on, a `CREATE INDEX CONCURRENTLY` or `VACUUM` outside `atomic()` failed with "cannot run inside a transaction block" if a comment beside it contained a `;`.** The string was taken for several statements, which are never sent again without a transaction. A `;` in a comment no longer counts, unless a quote (`'`, `"` or `$`) comes before it.
+
 ## [2.23.0] - 2026-12-30
 
 ### Added
@@ -524,7 +534,8 @@ First stable release. **BREAKING:** the instrument ladder shifted down one rung 
 
 - Added: initial release — `SetarModel`, `GuitarModel`, `SoftDeletableModel`, `DisableSignals`, `makeguitarmigrations`.
 
-[Unreleased]: https://github.com/Behnam-RK/django-guitars/compare/v2.23.0...HEAD
+[Unreleased]: https://github.com/Behnam-RK/django-guitars/compare/v2.23.1...HEAD
+[2.23.1]: https://github.com/Behnam-RK/django-guitars/releases/tag/v2.23.1
 [2.23.0]: https://github.com/Behnam-RK/django-guitars/releases/tag/v2.23.0
 [2.22.0]: https://github.com/Behnam-RK/django-guitars/releases/tag/v2.22.0
 [2.21.0]: https://github.com/Behnam-RK/django-guitars/releases/tag/v2.21.0

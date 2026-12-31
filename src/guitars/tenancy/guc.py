@@ -47,6 +47,8 @@ _ENDS_ONE = frozenset({'ROLLBACK', 'ABORT', 'COMMIT', 'END'})
 _ENDS_ONE_WORD = re.compile(
     r'\b(?:ROLLBACK|ABORT|COMMIT|END)\b', re.I
 )  # literals: no backtracking
+_ENDS_A_LINE = re.compile(r'[\r\n]')  # as PostgreSQL's scanner ends a ``--`` comment
+_COMMENT_SEMICOLON_OR_QUOTE = re.compile(r'--|/\*|[;\'"$]')
 
 # SQLSTATE 42501 insufficient_privilege -- what a WITH CHECK violation raises.
 _RLS_SQLSTATE = '42501'
@@ -55,7 +57,8 @@ _ABORTED_SQLSTATE = '25P02'
 # SQLSTATE 25001 active_sql_transaction -- "VACUUM cannot run inside a transaction block".
 _REFUSES_A_TRANSACTION_SQLSTATE = '25001'
 
-# libpq's PQTRANS_INTRANS and PQTRANS_INERROR, which psycopg and psycopg2 both report.
+# libpq's PQTRANS_IDLE, then _INTRANS and _INERROR, which psycopg and psycopg2 both report.
+_IDLE = 0
 _IN_TRANSACTION = frozenset({2, 3})
 
 
@@ -170,8 +173,8 @@ def _publish(connection: BaseDatabaseWrapper, state: dict[str, str]) -> None:
     # Never forgotten: a clear is undone by a rollback of a transaction Django cannot see (a raw
     # BEGIN), and only the name says what to clear then. Dimension names are model field names.
     setattr(connection, _NAMES, getattr(connection, _NAMES, frozenset()) | updates.keys())
-    if pooled and not connection.in_atomic_block:
-        # Local to a transaction Django cannot see, so nothing would say when it ended.
+    if not _ends_in_sight(connection):
+        # Nothing would say when it is reverted, not even once autocommit is back on.
         setattr(connection, _CACHE, None)
         return
     # Registered only after the write landed, so a failed publish leaves no marker
@@ -202,17 +205,20 @@ def _aborted_transaction(exc: BaseException) -> bool:
     return any(_sqlstate(link) == _ABORTED_SQLSTATE for link in _walk_chain(exc))
 
 
+def _ends_in_sight(connection: BaseDatabaseWrapper) -> bool:
+    """Whether what reverts a publish made now is something we see. Under ``set_autocommit(False)``
+    or a raw ``BEGIN`` it is not: a ``rollback()`` by hand sends no statement through a wrapper."""
+    if connection.in_atomic_block:
+        return connection.commit_on_exit  # False for an atomic() inside a manual transaction
+    return connection.autocommit and not _pooled() and not _in_transaction(connection)
+
+
 def _ensure(connection: BaseDatabaseWrapper) -> None:
     if connection.vendor != 'postgresql':
         return
     state = desired_state()
     cached = getattr(connection, _CACHE, None)
-    if _pooled() and not (connection.in_atomic_block and connection.commit_on_exit):
-        # Only an atomic() that commits its own transaction vouches for a SET LOCAL. Under
-        # set_autocommit(False) a manual commit() ends it, sends no statement we see, and leaves
-        # the marker's hook registered.
-        cached = None
-    if cached is not None:
+    if cached is not None and _ends_in_sight(connection):
         cached_state, cached_fingerprint, marker = cached
         if (
             cached_state == state
@@ -250,6 +256,22 @@ def _distrust(connection: BaseDatabaseWrapper) -> None:
         setattr(connection, _CACHE, (cached[0], None, cached[2]))
 
 
+def _resync_driver(connection: BaseDatabaseWrapper) -> None:
+    """After a raw ``COMMIT`` psycopg2 believes its transaction still open and starts none, so the
+    next ``SET LOCAL`` would be lost at once. Its own ``rollback()``, of nothing, corrects that."""
+    if connection.vendor != 'postgresql' or connection.autocommit:
+        return
+    from django.db.backends.postgresql import psycopg_any  # noqa: PLC0415 - needs a driver
+
+    if (
+        psycopg_any.is_psycopg3
+    ):  # needs none, and refuses a rollback() inside its own transaction()
+        return
+    driver = connection.connection  # pragma: no cover - by tests/test_psycopg2.py, in a subprocess
+    if driver is not None and driver.info.transaction_status == _IDLE:  # pragma: no cover
+        driver.rollback()
+
+
 def _skip_noise(sql: str, at: int) -> int:
     """Index of the first character at or after *at* that is not whitespace or a comment. A scan,
     not a pattern: this runs on every statement, and a backtracking one hangs the connection."""
@@ -258,8 +280,8 @@ def _skip_noise(sql: str, at: int) -> int:
         if sql[at].isspace():
             at += 1
         elif sql.startswith('--', at):
-            end = sql.find('\n', at)
-            at = size if end < 0 else end + 1
+            end = _ENDS_A_LINE.search(sql, at)
+            at = end.end() if end else size
         elif sql.startswith('/*', at):
             depth, at = 1, at + 2  # PostgreSQL nests them
             while at < size and depth:
@@ -294,9 +316,7 @@ def _text(sql: object) -> str | None:
 
 def _readable(connection: BaseDatabaseWrapper, sql: object) -> object:
     """*sql* with a driver object (``psycopg.sql``, ``t'...'``) rendered, so that a ``BEGIN`` or
-    ``COMMIT`` in one is recognised. Only in pooled mode: the default mode has never read them."""
-    if connection.vendor != 'postgresql' or not _pooled():
-        return sql
+    ``COMMIT`` in one is recognised."""
     as_string = getattr(sql, 'as_string', None)
     if type(sql).__module__ == 'string.templatelib':  # pragma: no cover - needs Python 3.14
         from psycopg import sql as driver_sql  # noqa: PLC0415 - optional: psycopg2 has none
@@ -324,9 +344,22 @@ def _reverts_a_set(sql: object) -> bool:
 
 def _lone_statement(sql: object) -> str | None:
     """*sql* as text if it is one statement, else ``None``: with more behind it, or unreadable, it
-    may read or write rows whatever its first word says. A quoted ``;`` counts, the safe way."""
+    may read or write rows whatever its first word says. A ``;`` in a comment does not count, but
+    past a quote every ``;`` does, the safe way: a literal like ``'--'`` may hide a real one."""
     sql = _text(sql)
-    return None if sql is None or ';' in sql.rstrip().rstrip(';') else sql
+    if sql is None:
+        return None
+    at = 0
+    while found := _COMMENT_SEMICOLON_OR_QUOTE.search(sql, at):
+        at = found.start()
+        if found[0] == ';':
+            while sql.startswith(';', at):
+                at = _skip_noise(sql, at + 1)
+            return sql if at == len(sql) else None
+        if found[0] in {"'", '"', '$'}:
+            return None if ';' in sql[at:].rstrip().rstrip(';') else sql
+        at = _skip_noise(sql, at)
+    return sql
 
 
 def _opens_a_transaction(sql: object) -> bool:
@@ -334,9 +367,20 @@ def _opens_a_transaction(sql: object) -> bool:
     return _word(_text(sql) or '', 0)[0] in {'BEGIN', 'START'}
 
 
+def _sets_the_transaction(sql: object) -> bool:
+    """Whether *sql* is a lone ``SET TRANSACTION``: PostgreSQL refuses it after any query, a publish
+    included, and it reads no row. The statement after it publishes."""
+    text = _text(sql) or ''
+    word, at = _word(text, 0)
+    if word != 'SET' or _word(text, at)[0] != 'TRANSACTION':
+        return False
+    return _lone_statement(text) is not None
+
+
 def _in_transaction(connection: BaseDatabaseWrapper) -> bool:
     """Whether the driver has a transaction open, Django's or not."""
-    return connection.connection.info.transaction_status in _IN_TRANSACTION
+    driver = connection.connection  # None for a cursor that outlived a close()
+    return driver is not None and driver.info.transaction_status in _IN_TRANSACTION
 
 
 def _needs_own_transaction(connection: BaseDatabaseWrapper, sql: object) -> bool:
@@ -398,7 +442,7 @@ def _wrapper(
     statement = functools.partial(execute, sql, params, many, context)
     text = _readable(connection, sql)
     own_transaction = not syncing and _needs_own_transaction(connection, text)
-    if not (syncing or own_transaction):
+    if not (syncing or own_transaction or _sets_the_transaction(text)):
         _ensure(connection)
     try:
         return _in_own_transaction(connection, text, statement) if own_transaction else statement()
@@ -416,9 +460,10 @@ def _wrapper(
         ) from exc
     finally:
         # In ``finally``: a stale cache fails open, one extra republish does not.
-        # Pooled, one that still cannot be read may have ended the transaction.
-        if not syncing and (_reverts_a_set(text) or (_text(text) is None and _pooled())):
+        # One that still cannot be read may have ended the transaction.
+        if not syncing and (_reverts_a_set(text) or _text(text) is None):
             _distrust(connection)
+            _resync_driver(connection)
 
 
 def install_on(connection: BaseDatabaseWrapper) -> None:

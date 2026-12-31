@@ -1,6 +1,6 @@
 [project]
 name = "django-guitars"
-version = "2.23.0"
+version = "2.23.1"
 description = "A kit of reusable Django utilities: base models, PostgreSQL soft deletion, and more."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -68,6 +68,8 @@ dev = [
     # [pool] adds psycopg_pool, needed only for the Django OPTIONS={"pool": True} test in
     # tests/test_concurrency.py; that test skips itself where the pin doesn't provide it.
     "psycopg[binary,pool]>=3.2",
+    # tests/test_psycopg2.py alone: Django picks psycopg 3 wherever it can import it.
+    "psycopg2-binary>=2.9.9",
     "django-stubs>=6.0.6,<7.0.0",
     # M2 (issue #9): behavioural-test dependencies. Dev/test-only -- the runtime
     # `dependencies` above stay Django-only.

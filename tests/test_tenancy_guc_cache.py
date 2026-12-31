@@ -4,12 +4,16 @@ Probes read ``current_setting`` through an ordinary cursor, so they pass the pub
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import sys
+from contextlib import nullcontext
 
 import pytest
-from django.db import DatabaseError, connection, transaction
+from django.db import DatabaseError, OperationalError, connection, connections, transaction
 from django.test.utils import CaptureQueriesContext
+from psycopg import Error as DriverError
+from psycopg import sql as driver_sql
 
 from guitars.gucs import guc_name
 from guitars.tenancy import guc
@@ -215,14 +219,16 @@ class TestTheMatcherNeverBacktracks:
     """It runs on every statement the wrapper sees, so a pattern that backtracks hangs the
     connection. A catastrophic one holds the GIL, so it is timed in a subprocess."""
 
-    @pytest.mark.parametrize('shape', ['leading', 'later', 'unclosed', 'nested'])
+    @pytest.mark.parametrize('shape', ['leading', 'later', 'unclosed', 'nested', 'dashes'])
     def test_many_comments_cost_next_to_nothing(self, shape):
         code = (
-            'from guitars.tenancy.guc import _reverts_a_set\n'
+            'from guitars.tenancy.guc import _lone_statement, _reverts_a_set\n'
             "sql = {'leading': '/* c */ ' * 2000 + 'SELECT 1',"
             " 'later': '/* a */ SELECT 1 ' + '/* c */ ' * 2000,"
             " 'unclosed': '/* ' + 'x ' * 20000,"
-            " 'nested': '/* ' * 2000 + '*/ ' * 2000 + 'SELECT 1'}[" + repr(shape) + "]\n"
+            " 'nested': '/* ' * 2000 + '*/ ' * 2000 + 'SELECT 1',"
+            " 'dashes': 'SELECT 1 ' + '- / ' * 20000 + '-- c; ' * 20000}[" + repr(shape) + "]\n"
+            "_lone_statement(sql + ';/* c; */' * 2000)\n"
             'print(_reverts_a_set(sql))'
         )
         done = subprocess.run(
@@ -259,7 +265,8 @@ class TestRollbackThroughOtherDoors:
 @pytest.mark.parametrize(
     'statement',
     ['COMMIT', 'COMMIT AND CHAIN', 'END', 'ROLLBACK', 'ABORT', 'ABORT AND CHAIN',
-     'ROLLBACK AND CHAIN', 'SELECT 1; ABORT', 'SELECT 1; COMMIT', 'SELECT 1; END'],
+     'ROLLBACK AND CHAIN', 'SELECT 1; ABORT', 'SELECT 1; COMMIT', 'SELECT 1; END',
+     '-- a carriage return ends a comment\rCOMMIT'],
 )
 def test_ending_the_transaction_in_raw_sql_republishes(transactional_db, statement):
     """Each undoes every ``SET LOCAL`` while Django still believes it is inside its block. Run in
@@ -292,15 +299,15 @@ class TestWhatIsNotARollback:
          'COMMIT AND CHAIN', 'END', 'ROLLBACK TO SAVEPOINT p', 'SELECT 1; ROLLBACK TO SAVEPOINT p',
          '; ROLLBACK TO SAVEPOINT p', "SET LOCAL x.y = 1; ROLLBACK TO SAVEPOINT p",
          'SELECT 1; ABORT', 'SELECT 1; ABORT WORK', 'SELECT 1; COMMIT', 'SELECT 1; END',
-         'SELECT 1; COMMIT AND CHAIN'],
+         'SELECT 1; COMMIT AND CHAIN', '-- x\rROLLBACK'],
     )
     def test_anything_that_ends_the_transaction_or_its_savepoint_counts(self, statement):
         """Each reverts every ``SET LOCAL``, ``AND CHAIN`` and a bare ``ROLLBACK`` included."""
         assert guc._reverts_a_set(statement) is True
 
-    def test_a_driver_object_is_not_inspected(self):
-        """A ``psycopg.sql.Composed`` cannot be read without a connection; it is documented, not
-        guessed at, and must not raise from the wrapper's ``finally``."""
+    def test_it_takes_text_only(self):
+        """``_readable`` renders a driver object first. What stays unreadable must not raise from
+        the wrapper's ``finally``, which distrusts the cache after it."""
         assert guc._reverts_a_set(object()) is False
         assert guc._reverts_a_set(None) is False
 
@@ -441,9 +448,8 @@ class TestASessionLevelPublishOutlivesATransactionLocalClear:
 
 
 def test_a_clear_made_inside_a_raw_transaction_is_undone_by_its_rollback(transactional_db):
-    """Django does not know about a raw BEGIN, so the publisher treats a clear inside it as
-    session-level and durable. The rollback undoes it: forgetting the name then leaves the old
-    value live. Found by running an extended fuzz against a version that did forget it."""
+    """A clear inside a raw BEGIN is made at session level, and the rollback undoes it: forgetting
+    the name then leaves the old value live. Found by running an extended fuzz against a version that did forget it."""
     with tenant(other='X'):
         scalar('SELECT 1')  # session level, before the transaction
         execute('BEGIN')
@@ -468,3 +474,120 @@ def test_a_later_transaction_republishes(transactional_db):
             assert _published() == str(label.pk)
         with transaction.atomic():
             assert _published() == str(label.pk)
+
+
+class TestATransactionEndedOutOfSight:
+    """What ends the transaction is not a statement the publisher can read, yet it reverts the
+    publish made in it, back to the scope an earlier statement left at session level."""
+
+    @pytest.fixture
+    def earlier_scope(self, transactional_db, tenants):
+        with tenant(label=tenants.b):
+            assert _published() == str(tenants.b.pk)
+        yield tenants
+        connection.close()
+
+    @pytest.mark.parametrize('in_atomic', [True, False])
+    @pytest.mark.parametrize('end', ['commit', 'rollback'])
+    def test_by_hand_with_autocommit_off(self, earlier_scope, in_atomic, end):
+        connection.set_autocommit(False)
+        with tenant(label=earlier_scope.a):
+            for _ in range(2):
+                with transaction.atomic() if in_atomic else nullcontext():
+                    assert _published() == str(earlier_scope.a.pk)
+                getattr(connection, end)()
+
+    @pytest.mark.parametrize('in_atomic', [True, False])
+    @pytest.mark.parametrize('end', ['commit', 'rollback'])
+    def test_by_hand_before_autocommit_is_back_on(self, earlier_scope, in_atomic, end):
+        """The usual ``finally: set_autocommit(True)``: what was published before it is no more
+        to be trusted after it."""
+        with tenant(label=earlier_scope.a):
+            connection.set_autocommit(False)
+            with transaction.atomic() if in_atomic else nullcontext():
+                assert _published() == str(earlier_scope.a.pk)
+            getattr(connection, end)()
+            connection.set_autocommit(True)
+
+            assert _published() == str(earlier_scope.a.pk)
+
+    @pytest.mark.parametrize('end', ['commit', 'rollback'])
+    def test_by_hand_after_a_raw_begin(self, earlier_scope, end):
+        with tenant(label=earlier_scope.b):
+            execute('BEGIN')  # so that the publish of the next scope is inside
+        with tenant(label=earlier_scope.a):
+            assert _published() == str(earlier_scope.a.pk)
+            getattr(connection, end)()
+
+            assert _published() == str(earlier_scope.a.pk)
+
+    @pytest.mark.parametrize('how', ['raw begin', 'autocommit off', 'atomic'])
+    def test_the_isolation_level_can_still_be_set_first(self, earlier_scope, how):
+        """PostgreSQL refuses it after any query, a publish included, and nothing is cached here."""
+        if how == 'raw begin':
+            execute('BEGIN')
+        elif how == 'autocommit off':
+            connection.set_autocommit(False)
+        with tenant(label=earlier_scope.a):
+            with transaction.atomic() if how == 'atomic' else nullcontext():
+                execute('-- first; of all\nSET TRANSACTION ISOLATION LEVEL REPEATABLE READ;')
+
+                assert scalar('SHOW transaction_isolation') == 'repeatable read'
+                assert _published() == str(earlier_scope.a.pk)
+
+    def test_a_query_behind_the_isolation_level_never_runs_unscoped(self, earlier_scope):
+        level = 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'
+        with tenant(label=earlier_scope.a), transaction.atomic():
+            with pytest.raises(DatabaseError, match='must be called before any query'):
+                execute(f'{level}; SELECT 1')
+            transaction.set_rollback(True)
+
+    def test_a_cursor_from_before_a_close_raises_the_drivers_error(self, earlier_scope):
+        """Code that reconnects catches ``OperationalError``."""
+        with tenant(label=earlier_scope.a):
+            _published()
+            cursor = connection.cursor()
+            connection.close()
+
+            with pytest.raises(OperationalError, match='closed'):
+                cursor.execute('SELECT 1')
+
+    @pytest.mark.parametrize('end', ['COMMIT', 'ROLLBACK'])
+    @pytest.mark.parametrize('form', ['text', 'object', 'template', 'unreadable'])
+    def test_by_a_driver_object(self, earlier_scope, form, end):
+        if form == 'object':
+            end = driver_sql.SQL(end)
+        elif form == 'template':
+            end = pytest.importorskip('string.templatelib').Template(end)
+        elif form == 'unreadable':
+            end = bytearray(end, 'ascii')  # psycopg runs any buffer
+        with tenant(label=earlier_scope.a), transaction.atomic():
+            assert _published() == str(earlier_scope.a.pk)
+            execute(end)
+            assert _published() == str(earlier_scope.a.pk)
+
+    @pytest.mark.django_db(transaction=True, databases=['default', 'nonpg'])
+    def test_another_vendor_ends_its_own(self):
+        """The wrapper sits on every connection, and only PostgreSQL drivers have ``info``."""
+        with transaction.atomic(using='nonpg'), connections['nonpg'].cursor() as cursor:
+            cursor.execute('ROLLBACK')
+            cursor.execute('BEGIN')
+
+    def test_psycopg_3_is_never_reset(self, earlier_scope):
+        """It needs none, and refuses a ``rollback()`` inside its own ``transaction()``, which would
+        replace the error of the statement."""
+        with tenant(label=earlier_scope.a), transaction.atomic():
+            _published()
+            block = connection.connection.transaction()
+            block.__enter__()
+            execute('COMMIT')
+            with contextlib.suppress(DriverError):  # its savepoint went with the COMMIT
+                block.__exit__(None, None, None)
+            assert _published() == str(earlier_scope.a.pk)
+
+    def test_a_block_that_commits_itself_still_publishes_once(self, earlier_scope):
+        with tenant(label=earlier_scope.a), transaction.atomic():
+            with CaptureQueriesContext(connection) as queries:
+                _published()
+                _published()
+        assert sum('set_config' in query['sql'] for query in queries) == 1

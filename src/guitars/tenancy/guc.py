@@ -169,14 +169,7 @@ def _publish(connection: BaseDatabaseWrapper, state: dict[str, str]) -> None:
     for name, value in updates.items():
         params += [name, value, is_local]
 
-    publish = functools.partial(_issue, connection, f'SELECT {fragments}', params)  # noqa: S608 - fixed fragments, bound params
-    publish()
-    if is_local and connection.connection.info.transaction_status == _IDLE:  # pragma: no cover
-        # psycopg2 only, by tests/test_psycopg2.py: after a raw COMMIT it believes its transaction
-        # is still open and starts none, so the SET LOCAL is gone already. Its own rollback(), of
-        # nothing, corrects that, and the next statement opens one as the connection is configured.
-        connection.connection.rollback()
-        publish()
+    _issue(connection, f'SELECT {fragments}', params)  # noqa: S608 - fixed fragments, bound params
     # Never forgotten: a clear is undone by a rollback of a transaction Django cannot see (a raw
     # BEGIN), and only the name says what to clear then. Dimension names are model field names.
     setattr(connection, _NAMES, getattr(connection, _NAMES, frozenset()) | updates.keys())
@@ -261,6 +254,16 @@ def _distrust(connection: BaseDatabaseWrapper) -> None:
     cached = getattr(connection, _CACHE, None)
     if cached is not None:
         setattr(connection, _CACHE, (cached[0], None, cached[2]))
+
+
+def _resync_driver(connection: BaseDatabaseWrapper) -> None:
+    """After a raw ``COMMIT`` psycopg2 believes its transaction still open and starts none, so the
+    next ``SET LOCAL`` would be lost at once. Its own ``rollback()``, of nothing, corrects that."""
+    if connection.vendor != 'postgresql' or connection.autocommit:
+        return
+    driver = connection.connection
+    if driver is not None and driver.info.transaction_status == _IDLE:
+        driver.rollback()
 
 
 def _skip_noise(sql: str, at: int) -> int:
@@ -454,6 +457,7 @@ def _wrapper(
         # One that still cannot be read may have ended the transaction.
         if not syncing and (_reverts_a_set(text) or _text(text) is None):
             _distrust(connection)
+            _resync_driver(connection)
 
 
 def install_on(connection: BaseDatabaseWrapper) -> None:

@@ -89,15 +89,47 @@ with tenant(label=1), transaction.atomic():
 """)
 
 
+def test_what_comes_right_after_a_raw_end(db):
+    """Neither goes through a publish first: ``SET TRANSACTION`` has none, and Django makes a
+    server-side cursor before the wrapper runs, which a later driver ``rollback()`` would void."""
+    _run("""
+with tenant(label=1), transaction.atomic():
+    published()
+    execute('COMMIT')
+    execute('SET TRANSACTION ISOLATION LEVEL SERIALIZABLE')
+    assert execute('SHOW transaction_isolation') == 'serializable'
+    execute('COMMIT')
+    with connection.chunked_cursor() as cursor:
+        cursor.execute('SELECT current_setting(%s, true)', [guc_name('label')])
+        assert cursor.fetchone()[0] == '1'
+""")
+
+
+def test_a_raw_end_with_autocommit_off(db):
+    _run("""
+connection.set_autocommit(False)
+with tenant(label=1):
+    published()
+    execute('COMMIT')
+    assert published() == '1'
+    assert in_transaction()
+""")
+
+
 def test_a_transaction_ended_by_hand(db):
     _run("""
-for begin in (lambda: connection.set_autocommit(False), lambda: execute('BEGIN')):
+by_hand = [
+    (lambda: connection.set_autocommit(False), connection.rollback),
+    (lambda: execute('BEGIN'), lambda: execute('ROLLBACK')),
+]
+for begin, end in by_hand:
     with tenant(label=2):
         begin()
     with tenant(label=1):
         assert published() == '1'
-        connection.rollback()
+        end()
         connection.set_autocommit(True)
+        assert not in_transaction()
         assert published() == '1', published()
 """)
 

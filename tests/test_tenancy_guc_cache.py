@@ -9,7 +9,7 @@ import sys
 from contextlib import nullcontext
 
 import pytest
-from django.db import DatabaseError, OperationalError, connection, transaction
+from django.db import DatabaseError, OperationalError, connection, connections, transaction
 from django.test.utils import CaptureQueriesContext
 from psycopg import sql as driver_sql
 
@@ -563,6 +563,13 @@ class TestATransactionEndedOutOfSight:
             assert _published() == str(earlier_scope.a.pk)
             execute(end)
             assert _published() == str(earlier_scope.a.pk)
+
+    @pytest.mark.django_db(transaction=True, databases=['default', 'nonpg'])
+    def test_another_vendor_ends_its_own(self):
+        """The wrapper sits on every connection, and only PostgreSQL drivers have ``info``."""
+        with transaction.atomic(using='nonpg'), connections['nonpg'].cursor() as cursor:
+            cursor.execute('ROLLBACK')
+            cursor.execute('BEGIN')
 
     def test_a_block_that_commits_itself_still_publishes_once(self, earlier_scope):
         with tenant(label=earlier_scope.a), transaction.atomic():

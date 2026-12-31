@@ -205,9 +205,20 @@ def _aborted_transaction(exc: BaseException) -> bool:
     return any(_sqlstate(link) == _ABORTED_SQLSTATE for link in _walk_chain(exc))
 
 
+def _in_pipeline(connection: BaseDatabaseWrapper) -> bool:
+    """Whether psycopg 3's pipeline mode is on: results come later, all since the last sync is one
+    implicit transaction, and a failure in it undoes what was sent before."""
+    driver = (
+        connection.connection
+    )  # None for a cursor that outlived a close(); psycopg2 has no mode
+    return driver is not None and bool(getattr(driver.info, 'pipeline_status', 0))
+
+
 def _ends_in_sight(connection: BaseDatabaseWrapper) -> bool:
     """Whether what reverts a publish made now is something we see. Under ``set_autocommit(False)``
     or a raw ``BEGIN`` it is not: a ``rollback()`` by hand sends no statement through a wrapper."""
+    if _in_pipeline(connection):
+        return False
     if connection.in_atomic_block:
         return connection.commit_on_exit  # False for an atomic() inside a manual transaction
     return connection.autocommit and not _pooled() and not _in_transaction(connection)
@@ -390,7 +401,8 @@ def _needs_own_transaction(connection: BaseDatabaseWrapper, sql: object) -> bool
         return False
     if connection.in_atomic_block or not connection.get_autocommit():
         return False
-    if _in_transaction(connection):
+    # A pipeline is a transaction already, and one of ours that failed in it would stay open.
+    if _in_transaction(connection) or _in_pipeline(connection):
         return False
     # With more behind the BEGIN, that needs the scope published before it.
     return not _opens_a_transaction(sql) or _lone_statement(sql) is None

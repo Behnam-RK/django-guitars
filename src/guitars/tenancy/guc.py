@@ -4,6 +4,7 @@ CLAUDE.md's checklist and :func:`_transaction_marker`."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import re
 from typing import TYPE_CHECKING
@@ -169,7 +170,8 @@ def _publish(connection: BaseDatabaseWrapper, state: dict[str, str]) -> None:
     for name, value in updates.items():
         params += [name, value, is_local]
 
-    _issue(connection, f'SELECT {fragments}', params)  # noqa: S608 - fixed fragments, bound params
+    with _unprepared_in_a_pipeline(connection):
+        _issue(connection, f'SELECT {fragments}', params)  # noqa: S608 - fixed fragments, bound params
     # Never forgotten: a clear is undone by a rollback of a transaction Django cannot see (a raw
     # BEGIN), and only the name says what to clear then. Dimension names are model field names.
     setattr(connection, _NAMES, getattr(connection, _NAMES, frozenset()) | updates.keys())
@@ -212,6 +214,21 @@ def _in_pipeline(connection: BaseDatabaseWrapper) -> bool:
         connection.connection
     )  # None for a cursor that outlived a close(); psycopg2 has no mode
     return driver is not None and bool(getattr(driver.info, 'pipeline_status', 0))
+
+
+@contextlib.contextmanager
+def _unprepared_in_a_pipeline(connection: BaseDatabaseWrapper) -> Iterator[None]:
+    """psycopg records a prepared name when it sends it, though after an earlier failure the server
+    skips it: a publish repeated enough to be prepared would then fail for good."""
+    if not _in_pipeline(connection):
+        yield
+        return
+    driver = connection.connection
+    threshold, driver.prepare_threshold = driver.prepare_threshold, None
+    try:
+        yield
+    finally:
+        driver.prepare_threshold = threshold
 
 
 def _ends_in_sight(connection: BaseDatabaseWrapper) -> bool:
@@ -388,6 +405,16 @@ def _sets_the_transaction(sql: object) -> bool:
     return _lone_statement(text) is not None
 
 
+def _controls_a_pipeline(connection: BaseDatabaseWrapper, sql: object) -> bool:
+    """Whether *sql* is a lone ``BEGIN`` or ``ROLLBACK`` in a pipeline, which a publish before it
+    would break: refused in an aborted transaction, it takes the ``ROLLBACK`` along. Neither reads
+    a row, as a ``COMMIT`` may through a deferred trigger."""
+    if not _in_pipeline(connection):
+        return False
+    word = _word(_text(sql) or '', 0)[0]
+    return word in {'BEGIN', 'START', 'ROLLBACK', 'ABORT'} and _lone_statement(sql) is not None
+
+
 def _in_transaction(connection: BaseDatabaseWrapper) -> bool:
     """Whether the driver has a transaction open, Django's or not."""
     driver = connection.connection  # None for a cursor that outlived a close()
@@ -454,7 +481,8 @@ def _wrapper(
     statement = functools.partial(execute, sql, params, many, context)
     text = _readable(connection, sql)
     own_transaction = not syncing and _needs_own_transaction(connection, text)
-    if not (syncing or own_transaction or _sets_the_transaction(text)):
+    unscoped = _sets_the_transaction(text) or _controls_a_pipeline(connection, text)
+    if not (syncing or own_transaction or unscoped):
         _ensure(connection)
     try:
         return _in_own_transaction(connection, text, statement) if own_transaction else statement()

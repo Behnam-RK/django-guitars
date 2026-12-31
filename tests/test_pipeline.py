@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pytest
 from django.db import DatabaseError, connection, transaction
+from django.db.backends.postgresql.base import ServerBindingCursor
 from psycopg import Error as DriverError
 
 from guitars.gucs import guc_name
@@ -123,3 +124,45 @@ def test_what_a_pipeline_wrote_outside_atomic_is_committed(earlier_scope):
 
     with tenancy_bypassed():
         assert set(Release.objects.values_list('title', flat=True)) == {'renamed', 'release-b'}
+
+
+def test_a_savepoint_is_recovered_inside_a_pipeline(earlier_scope):
+    """A publish before its ``ROLLBACK TO`` would be refused, and take the ``ROLLBACK TO`` along."""
+    a = str(earlier_scope.a.pk)
+    with tenant(label=earlier_scope.a), transaction.atomic(), _pipeline() as pipeline:
+        with (
+            pytest.raises((DatabaseError, DriverError), match='division by zero'),
+            transaction.atomic(),
+        ):
+            execute('SELECT 1 / 0')
+            pipeline.sync()
+
+        assert _published() == a
+
+
+@pytest.mark.parametrize('separately', [False, True])
+def test_the_isolation_level_inside_a_pipeline(earlier_scope, separately):
+    level = 'ISOLATION LEVEL SERIALIZABLE'
+    with tenant(label=earlier_scope.a), _pipeline():
+        for sql in ['BEGIN', f'SET TRANSACTION {level}'] if separately else [f'BEGIN {level}']:
+            execute(sql)
+        assert _value('SHOW transaction_isolation') == 'serializable'
+        assert _published() == str(earlier_scope.a.pk)
+        execute('ROLLBACK')
+
+
+def test_a_failure_does_not_leave_a_statement_half_prepared(earlier_scope):
+    """The publish is repeated enough to be prepared. psycopg records the name at once, and does
+    not notice that the server skipped it because an earlier statement had failed."""
+    driver = connection.connection
+    driver.cursor_factory = ServerBindingCursor  # OPTIONS['server_side_binding']
+    driver.prepare_threshold = 3
+    with tenant(label=earlier_scope.a):
+        with pytest.raises((DatabaseError, DriverError), match='division by zero'), _pipeline():
+            execute('SELECT 1 / 0')
+            for number in range(8):
+                execute(f'SELECT {number}')
+
+        assert driver.prepare_threshold == 3
+        for _ in range(5):
+            assert _published() == str(earlier_scope.a.pk)

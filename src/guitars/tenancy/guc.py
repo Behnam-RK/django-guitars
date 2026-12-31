@@ -261,8 +261,14 @@ def _resync_driver(connection: BaseDatabaseWrapper) -> None:
     next ``SET LOCAL`` would be lost at once. Its own ``rollback()``, of nothing, corrects that."""
     if connection.vendor != 'postgresql' or connection.autocommit:
         return
-    driver = connection.connection
-    if driver is not None and driver.info.transaction_status == _IDLE:
+    from django.db.backends.postgresql import psycopg_any  # noqa: PLC0415 - needs a driver
+
+    if (
+        psycopg_any.is_psycopg3
+    ):  # needs none, and refuses a rollback() inside its own transaction()
+        return
+    driver = connection.connection  # pragma: no cover - by tests/test_psycopg2.py, in a subprocess
+    if driver is not None and driver.info.transaction_status == _IDLE:  # pragma: no cover
         driver.rollback()
 
 

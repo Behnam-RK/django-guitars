@@ -4,6 +4,7 @@ Probes read ``current_setting`` through an ordinary cursor, so they pass the pub
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import sys
 from contextlib import nullcontext
@@ -11,6 +12,7 @@ from contextlib import nullcontext
 import pytest
 from django.db import DatabaseError, OperationalError, connection, connections, transaction
 from django.test.utils import CaptureQueriesContext
+from psycopg import Error as DriverError
 from psycopg import sql as driver_sql
 
 from guitars.gucs import guc_name
@@ -570,6 +572,18 @@ class TestATransactionEndedOutOfSight:
         with transaction.atomic(using='nonpg'), connections['nonpg'].cursor() as cursor:
             cursor.execute('ROLLBACK')
             cursor.execute('BEGIN')
+
+    def test_psycopg_3_is_never_reset(self, earlier_scope):
+        """It needs none, and refuses a ``rollback()`` inside its own ``transaction()``, which would
+        replace the error of the statement."""
+        with tenant(label=earlier_scope.a), transaction.atomic():
+            _published()
+            block = connection.connection.transaction()
+            block.__enter__()
+            execute('COMMIT')
+            with contextlib.suppress(DriverError):  # its savepoint went with the COMMIT
+                block.__exit__(None, None, None)
+            assert _published() == str(earlier_scope.a.pk)
 
     def test_a_block_that_commits_itself_still_publishes_once(self, earlier_scope):
         with tenant(label=earlier_scope.a), transaction.atomic():

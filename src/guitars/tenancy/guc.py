@@ -210,10 +210,10 @@ def _aborted_transaction(exc: BaseException) -> bool:
 def _in_pipeline(connection: BaseDatabaseWrapper) -> bool:
     """Whether psycopg 3's pipeline mode is on: results come later, all since the last sync is one
     implicit transaction, and a failure in it undoes what was sent before."""
-    driver = (
-        connection.connection
-    )  # None for a cursor that outlived a close(); psycopg2 has no mode
-    return driver is not None and bool(getattr(driver.info, 'pipeline_status', 0))
+    if connection.vendor != 'postgresql':
+        return False
+    driver = connection.connection  # None for a cursor that outlived a close()
+    return driver is not None and bool(getattr(driver.info, 'pipeline_status', 0))  # not psycopg2
 
 
 @contextlib.contextmanager

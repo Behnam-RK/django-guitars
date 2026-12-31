@@ -239,8 +239,8 @@ class TestInsideATransaction:
 
     @pytest.mark.parametrize('outside', [False, True])
     def test_a_manual_commit_with_autocommit_off(self, pooled, outside):
-        """``commit()`` sends no statement the publisher sees and keeps the marker's hook. A read
-        between the two blocks would drop the cache, so without one is the case that goes stale."""
+        """``commit()`` sends no statement the publisher sees, and would keep the marker's hook of a
+        cached publish live. A read between the two blocks would hide that, so go without too."""
         connection.set_autocommit(False)
         try:
             with tenant(label=pooled.a):
@@ -308,6 +308,15 @@ class TestAFailedStatement:
 
 
 class TestAStatementThatRefusesATransaction:
+    def test_the_isolation_level_after_a_raw_begin(self, pooled):
+        with tenant(label=pooled.a):
+            execute('BEGIN')
+            execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+
+            assert scalar('SHOW transaction_isolation') == 'repeatable read'
+            assert scalar(_COUNT) == 1
+            execute('ROLLBACK')
+
     def test_vacuum_runs_bare(self, pooled):
         execute(f'VACUUM {Band._meta.db_table}')
 

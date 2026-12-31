@@ -350,9 +350,20 @@ def _opens_a_transaction(sql: object) -> bool:
     return _word(_text(sql) or '', 0)[0] in {'BEGIN', 'START'}
 
 
+def _sets_the_transaction(sql: object) -> bool:
+    """Whether *sql* is a lone ``SET TRANSACTION``: PostgreSQL refuses it after any query, a publish
+    included, and it reads no row. The statement after it publishes."""
+    text = _text(sql) or ''
+    word, at = _word(text, 0)
+    if word != 'SET' or _word(text, at)[0] != 'TRANSACTION':
+        return False
+    return _lone_statement(text) is not None
+
+
 def _in_transaction(connection: BaseDatabaseWrapper) -> bool:
     """Whether the driver has a transaction open, Django's or not."""
-    return connection.connection.info.transaction_status in _IN_TRANSACTION
+    driver = connection.connection  # None for a cursor that outlived a close()
+    return driver is not None and driver.info.transaction_status in _IN_TRANSACTION
 
 
 def _needs_own_transaction(connection: BaseDatabaseWrapper, sql: object) -> bool:
@@ -414,7 +425,7 @@ def _wrapper(
     statement = functools.partial(execute, sql, params, many, context)
     text = _readable(connection, sql)
     own_transaction = not syncing and _needs_own_transaction(connection, text)
-    if not (syncing or own_transaction):
+    if not (syncing or own_transaction or _sets_the_transaction(text)):
         _ensure(connection)
     try:
         return _in_own_transaction(connection, text, statement) if own_transaction else statement()

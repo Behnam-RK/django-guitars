@@ -9,7 +9,7 @@ import sys
 from contextlib import nullcontext
 
 import pytest
-from django.db import DatabaseError, connection, transaction
+from django.db import DatabaseError, OperationalError, connection, transaction
 from django.test.utils import CaptureQueriesContext
 from psycopg import sql as driver_sql
 
@@ -303,9 +303,9 @@ class TestWhatIsNotARollback:
         """Each reverts every ``SET LOCAL``, ``AND CHAIN`` and a bare ``ROLLBACK`` included."""
         assert guc._reverts_a_set(statement) is True
 
-    def test_a_driver_object_is_not_inspected(self):
-        """A ``psycopg.sql.Composed`` cannot be read without a connection; it is documented, not
-        guessed at, and must not raise from the wrapper's ``finally``."""
+    def test_it_takes_text_only(self):
+        """``_readable`` renders a driver object first. What stays unreadable must not raise from
+        the wrapper's ``finally``, which distrusts the cache after it."""
         assert guc._reverts_a_set(object()) is False
         assert guc._reverts_a_set(None) is False
 
@@ -446,9 +446,8 @@ class TestASessionLevelPublishOutlivesATransactionLocalClear:
 
 
 def test_a_clear_made_inside_a_raw_transaction_is_undone_by_its_rollback(transactional_db):
-    """Django does not know about a raw BEGIN, so the publisher treats a clear inside it as
-    session-level and durable. The rollback undoes it: forgetting the name then leaves the old
-    value live. Found by running an extended fuzz against a version that did forget it."""
+    """A clear inside a raw BEGIN is made at session level, and the rollback undoes it: forgetting
+    the name then leaves the old value live. Found by running an extended fuzz against a version that did forget it."""
     with tenant(other='X'):
         scalar('SELECT 1')  # session level, before the transaction
         execute('BEGIN')
@@ -512,12 +511,44 @@ class TestATransactionEndedOutOfSight:
 
     @pytest.mark.parametrize('end', ['commit', 'rollback'])
     def test_by_hand_after_a_raw_begin(self, earlier_scope, end):
-        execute('BEGIN')  # before the scope opens, whose publish is then inside
+        with tenant(label=earlier_scope.b):
+            execute('BEGIN')  # so that the publish of the next scope is inside
         with tenant(label=earlier_scope.a):
             assert _published() == str(earlier_scope.a.pk)
             getattr(connection, end)()
 
             assert _published() == str(earlier_scope.a.pk)
+
+    @pytest.mark.parametrize('how', ['raw begin', 'autocommit off', 'atomic'])
+    def test_the_isolation_level_can_still_be_set_first(self, earlier_scope, how):
+        """PostgreSQL refuses it after any query, a publish included, and nothing is cached here."""
+        if how == 'raw begin':
+            execute('BEGIN')
+        elif how == 'autocommit off':
+            connection.set_autocommit(False)
+        with tenant(label=earlier_scope.a):
+            with transaction.atomic() if how == 'atomic' else nullcontext():
+                execute('-- first; of all\nSET TRANSACTION ISOLATION LEVEL REPEATABLE READ;')
+
+                assert scalar('SHOW transaction_isolation') == 'repeatable read'
+                assert _published() == str(earlier_scope.a.pk)
+
+    def test_a_query_behind_the_isolation_level_never_runs_unscoped(self, earlier_scope):
+        level = 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'
+        with tenant(label=earlier_scope.a), transaction.atomic():
+            with pytest.raises(DatabaseError, match='must be called before any query'):
+                execute(f'{level}; SELECT 1')
+            transaction.set_rollback(True)
+
+    def test_a_cursor_from_before_a_close_raises_the_drivers_error(self, earlier_scope):
+        """Code that reconnects catches ``OperationalError``."""
+        with tenant(label=earlier_scope.a):
+            _published()
+            cursor = connection.cursor()
+            connection.close()
+
+            with pytest.raises(OperationalError, match='closed'):
+                cursor.execute('SELECT 1')
 
     @pytest.mark.parametrize('end', ['COMMIT', 'ROLLBACK'])
     @pytest.mark.parametrize('form', ['text', 'object', 'template', 'unreadable'])
